@@ -23,6 +23,20 @@ export const WASM_MEM_OUT_IV_OFFSET = 1024;
 export const WASM_MEM_OUT_PARAMS_OFFSET = 1536;
 export const WASM_MAX_SLICE_POINTS = 64;
 
+// eSSVI / Dupire linear-memory regions (WASM page 0, above the raw-SVI slab [0..2047])
+export const WASM_ESSVI_K_OFFSET = 2048; // 32 f64 log-moneyness
+export const WASM_ESSVI_T_OFFSET = 2304; // 32 f64 maturities
+export const WASM_ESSVI_THETA_OFFSET = 2560; // 32 f64 ATM total variance theta_r
+export const WASM_ESSVI_PHI_OFFSET = 2816; // 32 f64 phi(theta_r)
+export const WASM_ESSVI_DTHETA_DT_OFFSET = 3072; // 32 f64 d theta / dT
+export const WASM_ESSVI_TARGET_W_OFFSET = 3328; // 256 f64 target total variance (16 x 16)
+export const WASM_ESSVI_OUT_IV_OFFSET = 5376; // 256 f64
+export const WASM_ESSVI_OUT_LOCAL_VOL_OFFSET = 7424; // 256 f64
+export const WASM_ESSVI_OUT_G_OFFSET = 9472; // 256 f64
+export const WASM_ESSVI_OUT_DWDT_OFFSET = 11520; // 256 f64
+export const WASM_ESSVI_MAX_ROWS = 16;
+export const WASM_ESSVI_MAX_COLS = 16;
+
 // --- Minimal Deterministic WebAssembly 1.0 Binary Emitter (zero runtime dependencies) ---
 function uleb(value: number): number[] {
   const out: number[] = [];
@@ -65,6 +79,137 @@ const I32 = 0x7f;
 const F64 = 0x7c;
 const VOID = 0x40;
 
+// --- Tiny instruction DSL used to emit the eSSVI kernels (all opcodes are plain WASM 1.0, zero imports) ---
+const lget = (i: number): number[] => [0x20, i];
+const lset = (i: number): number[] => [0x21, i];
+const fc = (v: number): number[] => [0x44, ...f64Bytes(v)];
+const F_ADD = [0xa0];
+const F_SUB = [0xa1];
+const F_MUL = [0xa2];
+const F_DIV = [0xa3];
+const F_SQRT = [0x9f];
+const F_MAX = [0xa5];
+const F_LT = [0x63];
+const F_LOAD = [0x2b, 3, 0];
+const F_STORE = [0x39, 3, 0];
+/** i32 byte address = ptr + (idx << 3) */
+const addr = (ptr: number, idx: number): number[] => [...lget(ptr), ...lget(idx), 0x41, 3, 0x74, 0x6a];
+const incr = (local: number): number[] => [...lget(local), 0x41, 1, 0x6a, ...lset(local)];
+
+/**
+ * Emits the shared per-cell eSSVI math. Expects locals: theta, phi, k, rho, omr2 (=1-rho^2) and writes
+ * z, tmp (=z+rho), q, w, wp, wpp, ws, tmp (reused as 1-k*wp/(2w)) and g into the supplied local slots.
+ */
+function emitEssviCell(L: {
+  theta: number; phi: number; k: number; rho: number; omr2: number;
+  z: number; q: number; w: number; wp: number; wpp: number; g: number; tmp: number; ws: number;
+}): number[] {
+  const { theta, phi, k, rho, omr2, z, q, w, wp, wpp, g, tmp, ws } = L;
+  return [
+    // z = phi * k ; tmp = z + rho ; q = sqrt(tmp^2 + omr2)
+    ...lget(phi), ...lget(k), ...F_MUL, ...lset(z),
+    ...lget(z), ...lget(rho), ...F_ADD, ...lset(tmp),
+    ...lget(tmp), ...lget(tmp), ...F_MUL, ...lget(omr2), ...F_ADD, ...F_SQRT, ...lset(q),
+    // w = 0.5 * theta * (1 + rho*z + q)
+    ...fc(0.5), ...lget(theta), ...F_MUL,
+    ...fc(1), ...lget(rho), ...lget(z), ...F_MUL, ...F_ADD, ...lget(q), ...F_ADD,
+    ...F_MUL, ...lset(w),
+    // ws = max(1e-6, w)
+    ...lget(w), ...fc(1e-6), ...F_MAX, ...lset(ws),
+    // wp = 0.5*theta*phi*(rho + (z+rho)/q)
+    ...fc(0.5), ...lget(theta), ...F_MUL, ...lget(phi), ...F_MUL,
+    ...lget(rho), ...lget(tmp), ...lget(q), ...F_DIV, ...F_ADD, ...F_MUL, ...lset(wp),
+    // wpp = 0.5*theta*phi^2*omr2 / q^3
+    ...fc(0.5), ...lget(theta), ...F_MUL, ...lget(phi), ...F_MUL, ...lget(phi), ...F_MUL, ...lget(omr2), ...F_MUL,
+    ...lget(q), ...lget(q), ...F_MUL, ...lget(q), ...F_MUL, ...F_DIV, ...lset(wpp),
+    // tmp = 1 - k*wp/(2*ws)
+    ...fc(1), ...lget(k), ...lget(wp), ...F_MUL, ...fc(2), ...lget(ws), ...F_MUL, ...F_DIV, ...F_SUB, ...lset(tmp),
+    // g = tmp^2 - 0.25*wp^2*(1/ws + 0.25) + 0.5*wpp
+    ...lget(tmp), ...lget(tmp), ...F_MUL,
+    ...fc(0.25), ...lget(wp), ...F_MUL, ...lget(wp), ...F_MUL, ...fc(1), ...lget(ws), ...F_DIV, ...fc(0.25), ...F_ADD, ...F_MUL,
+    ...F_SUB,
+    ...fc(0.5), ...lget(wpp), ...F_MUL, ...F_ADD, ...lset(g),
+  ];
+}
+
+/** essvi_loss_durrleman(kPtr, thetaPtr, phiPtr, targetWPtr, rows, cols, rho) -> f64 */
+function emitEssviLossBody(): number[] {
+  const kP = 0, thP = 1, phP = 2, tgP = 3, rows = 4, cols = 5, rho = 6;
+  const r = 7, c = 8, cell = 9;
+  const mse = 10, theta = 11, phi = 12, k = 13, z = 14, q = 15, w = 16, wp = 17, wpp = 18, g = 19, omr2 = 20, tmp = 21, ws = 22, diff = 23;
+  const instr: number[] = [
+    ...fc(1), ...lget(rho), ...lget(rho), ...F_MUL, ...F_SUB, ...lset(omr2),
+    0x02, VOID, 0x03, VOID,
+    ...lget(r), ...lget(rows), 0x4e, 0x0d, 1,
+    ...addr(thP, r), ...F_LOAD, ...lset(theta),
+    ...addr(phP, r), ...F_LOAD, ...lset(phi),
+    0x41, 0, ...lset(c),
+    0x02, VOID, 0x03, VOID,
+    ...lget(c), ...lget(cols), 0x4e, 0x0d, 1,
+    ...addr(kP, c), ...F_LOAD, ...lset(k),
+    ...emitEssviCell({ theta, phi, k, rho, omr2, z, q, w, wp, wpp, g, tmp, ws }),
+    // diff = w - target ; mse += diff^2
+    ...lget(w), ...addr(tgP, cell), ...F_LOAD, ...F_SUB, ...lset(diff),
+    ...lget(mse), ...lget(diff), ...lget(diff), ...F_MUL, ...F_ADD, ...lset(mse),
+    // if (g < 0) mse += 2 g^2
+    ...lget(g), ...fc(0), ...F_LT, 0x04, VOID,
+    ...lget(mse), ...fc(2), ...lget(g), ...F_MUL, ...lget(g), ...F_MUL, ...F_ADD, ...lset(mse),
+    0x0b,
+    ...incr(c), ...incr(cell),
+    0x0c, 0,
+    0x0b, 0x0b,
+    ...incr(r),
+    0x0c, 0,
+    0x0b, 0x0b,
+    // return mse / max(1, rows*cols)
+    ...lget(mse), ...fc(1), ...lget(rows), 0xb7, ...lget(cols), 0xb7, ...F_MUL, ...F_MAX, ...F_DIV,
+  ];
+  return encodeBody([[3, I32], [14, F64]], instr);
+}
+
+/** essvi_eval_surface_dupire(kPtr,tPtr,thetaPtr,phiPtr,dThetaPtr,outIvPtr,outLvPtr,outGPtr,outDwDtPtr,rows,cols,rho,gamma) */
+function emitEssviEvalBody(): number[] {
+  const kP = 0, tP = 1, thP = 2, phP = 3, dthP = 4, ivP = 5, lvP = 6, gP = 7, dwP = 8, rows = 9, cols = 10, rho = 11, gamma = 12;
+  const r = 13, c = 14, cell = 15;
+  const theta = 16, phi = 17, T = 18, dth = 19, alpha = 20, k = 21, z = 22, q = 23, w = 24, wp = 25, wpp = 26, g = 27, omr2 = 28, tmp = 29, ws = 30, dwdth = 31, dwdt = 32;
+  const instr: number[] = [
+    ...fc(1), ...lget(rho), ...lget(rho), ...F_MUL, ...F_SUB, ...lset(omr2),
+    0x02, VOID, 0x03, VOID,
+    ...lget(r), ...lget(rows), 0x4e, 0x0d, 1,
+    ...addr(thP, r), ...F_LOAD, ...lset(theta),
+    ...addr(phP, r), ...F_LOAD, ...lset(phi),
+    ...addr(tP, r), ...F_LOAD, ...lset(T),
+    ...addr(dthP, r), ...F_LOAD, ...lset(dth),
+    // alpha = (1 - gamma) / (1 + theta)
+    ...fc(1), ...lget(gamma), ...F_SUB, ...fc(1), ...lget(theta), ...F_ADD, ...F_DIV, ...lset(alpha),
+    0x41, 0, ...lset(c),
+    0x02, VOID, 0x03, VOID,
+    ...lget(c), ...lget(cols), 0x4e, 0x0d, 1,
+    ...addr(kP, c), ...F_LOAD, ...lset(k),
+    ...emitEssviCell({ theta, phi, k, rho, omr2, z, q, w, wp, wpp, g, tmp, ws }),
+    // dw/dtheta = 0.5*(1 + alpha*rho*z + (alpha*z^2 + rho*z*(1+alpha) + 1)/q)
+    ...fc(0.5),
+    ...fc(1), ...lget(alpha), ...lget(rho), ...F_MUL, ...lget(z), ...F_MUL, ...F_ADD,
+    ...lget(alpha), ...lget(z), ...F_MUL, ...lget(z), ...F_MUL,
+    ...lget(rho), ...lget(z), ...F_MUL, ...fc(1), ...lget(alpha), ...F_ADD, ...F_MUL, ...F_ADD,
+    ...fc(1), ...F_ADD, ...lget(q), ...F_DIV,
+    ...F_ADD, ...F_MUL, ...lset(dwdth),
+    ...lget(dwdth), ...lget(dth), ...F_MUL, ...lset(dwdt),
+    // outputs
+    ...addr(ivP, cell), ...lget(w), ...fc(1e-8), ...F_MAX, ...lget(T), ...fc(1e-6), ...F_MAX, ...F_DIV, ...F_SQRT, ...F_STORE,
+    ...addr(gP, cell), ...lget(g), ...F_STORE,
+    ...addr(dwP, cell), ...lget(dwdt), ...F_STORE,
+    ...addr(lvP, cell), ...lget(dwdt), ...fc(1e-8), ...F_MAX, ...lget(g), ...fc(1e-5), ...F_MAX, ...F_DIV, ...F_SQRT, ...F_STORE,
+    ...incr(c), ...incr(cell),
+    0x0c, 0,
+    0x0b, 0x0b,
+    ...incr(r),
+    0x0c, 0,
+    0x0b, 0x0b,
+  ];
+  return encodeBody([[3, I32], [17, F64]], instr);
+}
+
 /**
  * Compiles a verified WebAssembly 1.0 linear-memory binary exporting:
  *   - `memory`: 1-page (64 KB) WebAssembly linear memory
@@ -75,20 +220,24 @@ export function compileLinearMemorySviWasmBytecode(): Uint8Array<ArrayBuffer> {
   // Section 1: Type definitions
   const type0 = [0x60, 8, I32, I32, I32, F64, F64, F64, F64, F64, 1, F64];
   const type1 = [0x60, 9, I32, I32, I32, F64, F64, F64, F64, F64, F64, 0];
-  const typeSec = encodeSection(1, [2, ...type0, ...type1]);
+  const type2 = [0x60, 7, I32, I32, I32, I32, I32, I32, F64, 1, F64];
+  const type3 = [0x60, 13, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, I32, F64, F64, 0];
+  const typeSec = encodeSection(1, [4, ...type0, ...type1, ...type2, ...type3]);
 
-  // Section 3: Function section -> [type0, type1]
-  const funcSec = encodeSection(3, [2, 0, 1]);
+  // Section 3: Function section -> [type0, type1, type2, type3]
+  const funcSec = encodeSection(3, [4, 0, 1, 2, 3]);
 
   // Section 5: Memory section -> 1 page minimum (64 KB linear memory)
   const memSec = encodeSection(5, [1, 0x00, 1]);
 
   // Section 7: Exports -> memory, svi_loss_durrleman, svi_eval_slice_iv
   const expSec = encodeSection(7, [
-    3,
+    5,
     ...encodeString('memory'), 0x02, 0,
     ...encodeString('svi_loss_durrleman'), 0x00, 0,
     ...encodeString('svi_eval_slice_iv'), 0x00, 1,
+    ...encodeString('essvi_loss_durrleman'), 0x00, 2,
+    ...encodeString('essvi_eval_surface_dupire'), 0x00, 3,
   ]);
 
   // Body 0: svi_loss_durrleman(kPtr=0, wPtr=1, n=2, a=3, b=4, rho=5, m=6, sigma=7) -> f64
@@ -194,7 +343,7 @@ export function compileLinearMemorySviWasmBytecode(): Uint8Array<ArrayBuffer> {
   ];
   const body1 = encodeBody([[2, I32], [3, F64]], fn1Instr);
 
-  const codeSec = encodeSection(10, [2, ...body0, ...body1]);
+  const codeSec = encodeSection(10, [4, ...body0, ...body1, ...emitEssviLossBody(), ...emitEssviEvalBody()]);
   const bytes = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     ...typeSec,
@@ -210,6 +359,30 @@ export function compileLinearMemorySviWasmBytecode(): Uint8Array<ArrayBuffer> {
 
 interface LinearMemorySviExports {
   memory: WebAssembly.Memory;
+  essvi_loss_durrleman?: (
+    kPtr: number,
+    thetaPtr: number,
+    phiPtr: number,
+    targetWPtr: number,
+    rows: number,
+    cols: number,
+    rho: number
+  ) => number;
+  essvi_eval_surface_dupire?: (
+    kPtr: number,
+    tPtr: number,
+    thetaPtr: number,
+    phiPtr: number,
+    dThetaPtr: number,
+    outIvPtr: number,
+    outLvPtr: number,
+    outGPtr: number,
+    outDwDtPtr: number,
+    rows: number,
+    cols: number,
+    rho: number,
+    gamma: number
+  ) => void;
   svi_loss_durrleman: (
     kPtr: number,
     wPtr: number,
@@ -292,6 +465,36 @@ function solveLinear5x5(A: number[][], rhs: number[]): number[] | null {
   return x;
 }
 
+/** phi(theta) = eta / (theta^gamma * (1 + theta)^(1 - gamma)) (kept local to avoid a circular import). */
+function essviPhiLocal(theta: number, eta: number, gamma: number): number {
+  const th = Math.max(1e-9, theta);
+  return eta / (Math.pow(th, gamma) * Math.pow(1 + th, 1 - gamma));
+}
+
+/** Pure-TS eSSVI cell used as the non-WASM fallback (identical math to the WASM kernels). */
+function essviCellFallback(k: number, theta: number, phi: number, rho: number, gamma: number) {
+  const omr2 = 1 - rho * rho;
+  const z = phi * k;
+  const tmp = z + rho;
+  const q = Math.sqrt(tmp * tmp + omr2);
+  const w = 0.5 * theta * (1 + rho * z + q);
+  const ws = Math.max(1e-6, w);
+  const wp = 0.5 * theta * phi * (rho + tmp / q);
+  const wpp = (0.5 * theta * phi * phi * omr2) / (q * q * q);
+  const t1 = 1 - (k * wp) / (2 * ws);
+  const g = t1 * t1 - 0.25 * wp * wp * (1 / ws + 0.25) + 0.5 * wpp;
+  const alpha = (1 - gamma) / (1 + theta);
+  const dwdth = 0.5 * (1 + alpha * rho * z + (alpha * z * z + rho * z * (1 + alpha) + 1) / q);
+  return { w, g, dwdth };
+}
+
+export interface EssviWasmSurfaceEval {
+  essviIvMatrix: number[][];
+  dupireLocalVolMatrix: number[][];
+  durrlemanGMatrix: number[][];
+  partialWTMatrix: number[][];
+}
+
 function durrlemanGJs(k: number, p: SviParams): number {
   const dk = k - p.m;
   const root = Math.sqrt(dk * dk + p.sigma * p.sigma);
@@ -315,6 +518,18 @@ export class SviWasmLinearMemorySolver {
   private wView: Float64Array | null = null;
   private outIvView: Float64Array | null = null;
   private outParamView: Float64Array | null = null;
+  private essviViews: {
+    k: Float64Array;
+    t: Float64Array;
+    theta: Float64Array;
+    phi: Float64Array;
+    dTheta: Float64Array;
+    target: Float64Array;
+    outIv: Float64Array;
+    outLv: Float64Array;
+    outG: Float64Array;
+    outDw: Float64Array;
+  } | null = null;
   public readonly isWasmLinearMemoryActive: boolean;
 
   constructor() {
@@ -335,6 +550,24 @@ export class SviWasmLinearMemorySolver {
           this.wView = new Float64Array(buf, WASM_MEM_TARGET_W_OFFSET, WASM_MAX_SLICE_POINTS);
           this.outIvView = new Float64Array(buf, WASM_MEM_OUT_IV_OFFSET, WASM_MAX_SLICE_POINTS);
           this.outParamView = new Float64Array(buf, WASM_MEM_OUT_PARAMS_OFFSET, WASM_MAX_SLICE_POINTS);
+          if (
+            typeof exp.essvi_loss_durrleman === 'function' &&
+            typeof exp.essvi_eval_surface_dupire === 'function'
+          ) {
+            const cells = WASM_ESSVI_MAX_ROWS * WASM_ESSVI_MAX_COLS;
+            this.essviViews = {
+              k: new Float64Array(buf, WASM_ESSVI_K_OFFSET, 32),
+              t: new Float64Array(buf, WASM_ESSVI_T_OFFSET, 32),
+              theta: new Float64Array(buf, WASM_ESSVI_THETA_OFFSET, 32),
+              phi: new Float64Array(buf, WASM_ESSVI_PHI_OFFSET, 32),
+              dTheta: new Float64Array(buf, WASM_ESSVI_DTHETA_DT_OFFSET, 32),
+              target: new Float64Array(buf, WASM_ESSVI_TARGET_W_OFFSET, cells),
+              outIv: new Float64Array(buf, WASM_ESSVI_OUT_IV_OFFSET, cells),
+              outLv: new Float64Array(buf, WASM_ESSVI_OUT_LOCAL_VOL_OFFSET, cells),
+              outG: new Float64Array(buf, WASM_ESSVI_OUT_G_OFFSET, cells),
+              outDw: new Float64Array(buf, WASM_ESSVI_OUT_DWDT_OFFSET, cells),
+            };
+          }
           active = true;
         }
       } catch {
@@ -342,6 +575,142 @@ export class SviWasmLinearMemorySolver {
       }
     }
     this.isWasmLinearMemoryActive = active;
+  }
+
+  /**
+   * eSSVI objective evaluated natively in WASM: MSE of total variance + Durrleman g<0 penalty.
+   * Inputs are written straight into persistent Float64Array views over `wasm.memory.buffer`.
+   */
+  evalEssviLossInWasm(
+    logK: ArrayLike<number>,
+    thetaCurve: ArrayLike<number>,
+    targetWFlat: ArrayLike<number>,
+    rows: number,
+    cols: number,
+    rho: number,
+    eta: number,
+    gamma: number
+  ): number {
+    const R = Math.min(WASM_ESSVI_MAX_ROWS, rows);
+    const C = Math.min(WASM_ESSVI_MAX_COLS, cols);
+    if (this.exports && this.exports.essvi_loss_durrleman && this.essviViews) {
+      const v = this.essviViews;
+      for (let c = 0; c < C; c++) v.k[c] = logK[c];
+      for (let r = 0; r < R; r++) {
+        v.theta[r] = thetaCurve[r];
+        v.phi[r] = essviPhiLocal(thetaCurve[r], eta, gamma);
+      }
+      for (let i = 0; i < R * C; i++) v.target[i] = targetWFlat[i];
+      return this.exports.essvi_loss_durrleman(
+        WASM_ESSVI_K_OFFSET,
+        WASM_ESSVI_THETA_OFFSET,
+        WASM_ESSVI_PHI_OFFSET,
+        WASM_ESSVI_TARGET_W_OFFSET,
+        R,
+        C,
+        rho
+      );
+    }
+    let mse = 0;
+    for (let r = 0; r < R; r++) {
+      const phi = essviPhiLocal(thetaCurve[r], eta, gamma);
+      for (let c = 0; c < C; c++) {
+        const cell = essviCellFallback(logK[c], thetaCurve[r], phi, rho, gamma);
+        const d = cell.w - targetWFlat[r * C + c];
+        mse += d * d;
+        if (cell.g < 0) mse += 2 * cell.g * cell.g;
+      }
+    }
+    return mse / Math.max(1, R * C);
+  }
+
+  /**
+   * Evaluates the calibrated eSSVI surface plus analytical Dupire local vol, Durrleman g and dw/dT
+   * natively in WASM and reads the matrices straight back out of linear memory.
+   */
+  evalEssviDupireSurfaceInWasm(
+    logK: ArrayLike<number>,
+    maturitiesYears: ArrayLike<number>,
+    thetaCurve: ArrayLike<number>,
+    dThetaDtCurve: ArrayLike<number>,
+    rows: number,
+    cols: number,
+    rho: number,
+    eta: number,
+    gamma: number
+  ): EssviWasmSurfaceEval {
+    const R = Math.min(WASM_ESSVI_MAX_ROWS, rows);
+    const C = Math.min(WASM_ESSVI_MAX_COLS, cols);
+    const out: EssviWasmSurfaceEval = {
+      essviIvMatrix: [],
+      dupireLocalVolMatrix: [],
+      durrlemanGMatrix: [],
+      partialWTMatrix: [],
+    };
+    if (this.exports && this.exports.essvi_eval_surface_dupire && this.essviViews) {
+      const v = this.essviViews;
+      for (let c = 0; c < C; c++) v.k[c] = logK[c];
+      for (let r = 0; r < R; r++) {
+        v.t[r] = maturitiesYears[r];
+        v.theta[r] = thetaCurve[r];
+        v.phi[r] = essviPhiLocal(thetaCurve[r], eta, gamma);
+        v.dTheta[r] = dThetaDtCurve[r];
+      }
+      this.exports.essvi_eval_surface_dupire(
+        WASM_ESSVI_K_OFFSET,
+        WASM_ESSVI_T_OFFSET,
+        WASM_ESSVI_THETA_OFFSET,
+        WASM_ESSVI_PHI_OFFSET,
+        WASM_ESSVI_DTHETA_DT_OFFSET,
+        WASM_ESSVI_OUT_IV_OFFSET,
+        WASM_ESSVI_OUT_LOCAL_VOL_OFFSET,
+        WASM_ESSVI_OUT_G_OFFSET,
+        WASM_ESSVI_OUT_DWDT_OFFSET,
+        R,
+        C,
+        rho,
+        gamma
+      );
+      for (let r = 0; r < R; r++) {
+        const iv: number[] = [];
+        const lv: number[] = [];
+        const gg: number[] = [];
+        const dw: number[] = [];
+        for (let c = 0; c < C; c++) {
+          const idx = r * C + c;
+          iv.push(v.outIv[idx]);
+          lv.push(v.outLv[idx]);
+          gg.push(v.outG[idx]);
+          dw.push(v.outDw[idx]);
+        }
+        out.essviIvMatrix.push(iv);
+        out.dupireLocalVolMatrix.push(lv);
+        out.durrlemanGMatrix.push(gg);
+        out.partialWTMatrix.push(dw);
+      }
+      return out;
+    }
+    for (let r = 0; r < R; r++) {
+      const phi = essviPhiLocal(thetaCurve[r], eta, gamma);
+      const T = Math.max(1e-6, maturitiesYears[r]);
+      const iv: number[] = [];
+      const lv: number[] = [];
+      const gg: number[] = [];
+      const dw: number[] = [];
+      for (let c = 0; c < C; c++) {
+        const cell = essviCellFallback(logK[c], thetaCurve[r], phi, rho, gamma);
+        const dwdt = cell.dwdth * dThetaDtCurve[r];
+        iv.push(Math.sqrt(Math.max(1e-8, cell.w) / T));
+        gg.push(cell.g);
+        dw.push(dwdt);
+        lv.push(Math.sqrt(Math.max(1e-8, dwdt) / Math.max(1e-5, cell.g)));
+      }
+      out.essviIvMatrix.push(iv);
+      out.dupireLocalVolMatrix.push(lv);
+      out.durrlemanGMatrix.push(gg);
+      out.partialWTMatrix.push(dw);
+    }
+    return out;
   }
 
   /**

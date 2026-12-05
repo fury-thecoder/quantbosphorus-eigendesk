@@ -30,6 +30,18 @@ export const plugin = new PanelPlugin<EigenDesk3DOptions>(EigenDesk3DPanel).setP
         ],
       },
     })
+    .addSelect({
+      path: 'volShaderMode',
+      name: 'Vol Surface Shader Overlay',
+      defaultValue: DEFAULT_EIGENDESK3D_OPTIONS.volShaderMode,
+      settings: {
+        options: [
+          { value: 'IMPLIED_VOL', label: 'Implied Volatility' },
+          { value: 'DUPIRE_LOCAL_VOL', label: 'Dupire Local Volatility (eSSVI analytic)' },
+          { value: 'ARBITRAGE_HEATMAP', label: 'Arbitrage Violation Heatmap (g(k) < 0 / calendar)' },
+        ],
+      },
+    })
     .addBooleanSwitch({
       path: 'showWireframe',
       name: 'Show Topological Wireframe',

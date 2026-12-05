@@ -1,18 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { PanelProps } from '@grafana/data';
 import {
+  allocateEigenDeskSharedMemory,
   AuthorBadge,
   computeGreeksRiskLandscape,
   FeedConnectionStatus,
   getCurrentShockState,
+  getZeroCopyEssviSurfaceViews,
   GreeksLandscapeData,
   isGlobalExecutionActive,
   LobCanyonData,
   QuantMarketSimulator,
+  SharedMarketMemoryViews,
   StressShockState,
   subscribeGlobalExecution,
   subscribeQuantShock,
   VolatilitySurfaceData,
+  writeEssviDupireToSharedMemory,
   YieldCurveSurfaceData,
 } from '@quantbosphorus/quant-core';
 import {
@@ -20,6 +24,7 @@ import {
   EigenDesk3DOptions,
   GreeksMetric,
   SurfaceMode,
+  VolShaderOverlayMode,
 } from '../types';
 import { SurfaceMarker3D, ThreeSurfaceViewport } from './ThreeSurfaceViewport';
 
@@ -34,6 +39,17 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
   const [shock, setShock] = useState<StressShockState>(getCurrentShockState);
   const [globalPaused, setGlobalPaused] = useState<boolean>(isGlobalExecutionActive);
   const fallbackSimRef = useRef<QuantMarketSimulator | null>(null);
+  const [volShaderMode, setVolShaderMode] = useState<VolShaderOverlayMode>(
+    opts.volShaderMode ?? 'IMPLIED_VOL'
+  );
+  const sabRef = useRef<SharedMarketMemoryViews | null>(null);
+  if (!sabRef.current) {
+    sabRef.current = allocateEigenDeskSharedMemory();
+  }
+
+  useEffect(() => {
+    setVolShaderMode(opts.volShaderMode ?? 'IMPLIED_VOL');
+  }, [opts.volShaderMode]);
 
   useEffect(() => {
     setActiveMode(opts.surfaceMode);
@@ -96,6 +112,21 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
   }, [data.series, shock]);
 
   const { volSurface, yieldCurve, greeksLandscape, lobCanyon, feedStatus } = surfaceBundle;
+
+  // Publish eSSVI / Dupire / arbitrage matrices into the zero-copy SharedArrayBuffer region and expose
+  // Float64Array windows that alias that buffer directly (no JSON, no structured clone, no copies).
+  const zeroCopyViews = useMemo(() => {
+    const sab = sabRef.current;
+    if (!sab || !volSurface.essvi) {
+      return undefined;
+    }
+    try {
+      writeEssviDupireToSharedMemory(sab, volSurface.essvi);
+      return getZeroCopyEssviSurfaceViews(sab);
+    } catch {
+      return undefined;
+    }
+  }, [volSurface]);
 
   // Build active 3D matrix + markers + 2D slice data
   const viewData = useMemo(() => {
@@ -178,8 +209,25 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
       color: flag.type === 'SVI_MISPRICING' ? '#f59e0b' : '#ef4444',
     }));
     const safeRow = Math.min(selectedSliceRow, rawPct.length - 1);
+    const essviPct = volSurface.essvi?.essviIvMatrix.map((row) => row.map((v) => v * 100));
+    const localPct = volSurface.essvi?.dupireLocalVolMatrix.map((row) => row.map((v) => v * 100));
+    let sliceTitle = `2D Vol Smile (${volSurface.maturityLabels[safeRow] || '30D'}) \u2014 Raw vs ${essviPct ? 'eSSVI' : 'AI SVI'}`;
+    let slicePrimary = rawPct[safeRow] || [];
+    let sliceSecondary: number[] | undefined = (essviPct ?? sviPct)[safeRow] || [];
+    let secondaryLabel = essviPct ? 'eSSVI Fit' : 'SVI AI Fit';
+    if (volShaderMode === 'DUPIRE_LOCAL_VOL' && essviPct && localPct) {
+      sliceTitle = `Dupire Local Vol vs eSSVI IV (${volSurface.maturityLabels[safeRow] || '30D'})`;
+      slicePrimary = essviPct[safeRow] || [];
+      sliceSecondary = localPct[safeRow] || [];
+      secondaryLabel = 'Dupire \u03c3_loc';
+    } else if (volShaderMode === 'ARBITRAGE_HEATMAP' && volSurface.durrlemanGMatrix) {
+      sliceTitle = `Durrleman g(k) Density (${volSurface.maturityLabels[safeRow] || '30D'}) \u2014 g < 0 = butterfly arb`;
+      slicePrimary = volSurface.durrlemanGMatrix[safeRow] || [];
+      sliceSecondary = undefined;
+      secondaryLabel = '';
+    }
     return {
-      title: `3D Implied Vol Surface — ${volSurface.symbol} (Spot $${volSurface.spotPrice.toFixed(1)})`,
+      title: `3D Implied Vol Surface \u2014 ${volSurface.symbol} (Spot $${volSurface.spotPrice.toFixed(1)})`,
       zMatrix: rawPct,
       overlayZMatrix: sviPct,
       xLabels: volSurface.moneynessGrid.map((m) => `${Math.round(m * 100)}%`),
@@ -187,13 +235,13 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
       zUnit: '%',
       markers,
       highlightNegative: false,
-      sliceTitle: `2D Vol Smile (${volSurface.maturityLabels[safeRow] || '30D'}) — Raw vs AI SVI`,
+      sliceTitle,
       sliceXLabels: volSurface.moneynessGrid.map((m) => `${Math.round(m * 100)}%`),
-      slicePrimary: rawPct[safeRow] || [],
-      sliceSecondary: sviPct[safeRow] || [],
-      secondaryLabel: 'SVI AI Fit',
+      slicePrimary,
+      sliceSecondary,
+      secondaryLabel,
     };
-  }, [activeMode, volSurface, yieldCurve, greeksLandscape, lobCanyon, greeksMetric, selectedSliceRow]);
+  }, [activeMode, volSurface, yieldCurve, greeksLandscape, lobCanyon, greeksMetric, selectedSliceRow, volShaderMode]);
 
   const showDrawer = opts.showSliceDrawer && width >= 540;
   const drawerW = showDrawer ? Math.min(240, Math.floor(width * 0.3)) : 0;
@@ -201,6 +249,16 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
   const footerH = 26;
   const viewportW = Math.max(160, width - drawerW);
   const viewportH = Math.max(120, height - headerH - footerH);
+  const slicePrimaryLabel =
+    activeMode !== 'IMPLIED_VOL_SURFACE'
+      ? 'Market Raw'
+      : volShaderMode === 'ARBITRAGE_HEATMAP'
+        ? 'Durrleman g(k)'
+        : volShaderMode === 'DUPIRE_LOCAL_VOL'
+          ? 'eSSVI IV'
+          : 'Market Raw';
+  const sliceUnit =
+    activeMode === 'IMPLIED_VOL_SURFACE' && volShaderMode === 'ARBITRAGE_HEATMAP' ? '' : viewData.zUnit;
 
   // Render crisp 2D cross-section SVG
   const renderSliceSvg = () => {
@@ -231,10 +289,10 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
           <polyline fill="none" stroke="#38bdf8" strokeWidth={2} strokeDasharray="4 2" points={toPts(sec)} />
         )}
         <text x={pad} y={11} fill="#94a3b8" fontSize={9} fontFamily="monospace">
-          Max {maxV.toFixed(1)}{viewData.zUnit}
+          Max {maxV.toFixed(1)}{sliceUnit}
         </text>
         <text x={pad} y={svgH - 3} fill="#94a3b8" fontSize={9} fontFamily="monospace">
-          Min {minV.toFixed(1)}{viewData.zUnit}
+          Min {minV.toFixed(1)}{sliceUnit}
         </text>
       </svg>
     );
@@ -352,6 +410,21 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
             highlightNegative={viewData.highlightNegative}
             paused={globalPaused}
             onSelectRow={setSelectedSliceRow}
+            shaderMode={activeMode === 'IMPLIED_VOL_SURFACE' ? volShaderMode : undefined}
+            onChangeShaderMode={
+              activeMode === 'IMPLIED_VOL_SURFACE' && volSurface.essvi ? setVolShaderMode : undefined
+            }
+            localVolZMatrix={activeMode === 'IMPLIED_VOL_SURFACE' ? volSurface.dupireLocalVolMatrix : undefined}
+            durrlemanGMatrix={activeMode === 'IMPLIED_VOL_SURFACE' ? volSurface.durrlemanGMatrix : undefined}
+            partialWTMatrix={
+              activeMode === 'IMPLIED_VOL_SURFACE'
+                ? volSurface.essvi?.marketArbitrageReport.partialWTMatrix
+                : undefined
+            }
+            arbitrageHeatmapMatrix={
+              activeMode === 'IMPLIED_VOL_SURFACE' ? volSurface.arbitrageHeatmapMatrix : undefined
+            }
+            zeroCopyViews={activeMode === 'IMPLIED_VOL_SURFACE' ? zeroCopyViews : undefined}
           />
           <div
             style={{
@@ -389,9 +462,32 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
             {renderSliceSvg()}
 
             <div style={{ display: 'flex', gap: 8, fontSize: 10, color: '#94a3b8' }}>
-              <span style={{ color: '#f59e0b' }}>━ Market Raw</span>
+              <span style={{ color: '#f59e0b' }}>━ {slicePrimaryLabel}</span>
               {viewData.secondaryLabel && <span style={{ color: '#38bdf8' }}>┅ {viewData.secondaryLabel}</span>}
             </div>
+
+            {activeMode === 'IMPLIED_VOL_SURFACE' && volSurface.essvi && (
+              <div style={{ fontSize: 10, lineHeight: 1.5, color: '#cbd5e1' }}>
+                <div style={{ color: '#38bdf8', fontWeight: 600 }}>eSSVI Surface Fit</div>
+                <div>
+                  ρ={volSurface.essvi.params.rho.toFixed(3)} η={volSurface.essvi.params.eta.toFixed(3)} γ=
+                  {volSurface.essvi.params.gamma.toFixed(3)}
+                </div>
+                <div>
+                  RMSE {(volSurface.essvi.rmseIv * 100).toFixed(2)}v • min g(k){' '}
+                  {volSurface.essvi.marketArbitrageReport.minDurrlemanG.toFixed(3)}
+                </div>
+                <div style={{ color: volSurface.essvi.essviArbitrageReport.isArbitrageFree ? '#10b981' : '#dc143c' }}>
+                  {volSurface.essvi.essviArbitrageReport.isArbitrageFree
+                    ? '✓ Fitted surface static-arbitrage free'
+                    : '⚠ Fitted surface violates static no-arbitrage'}
+                </div>
+                <div style={{ color: volSurface.essvi.marketArbitrageReport.isArbitrageFree ? '#10b981' : '#fca5a5' }}>
+                  Market quotes: {volSurface.essvi.marketArbitrageReport.butterflyViolationCount} butterfly •{' '}
+                  {volSurface.essvi.marketArbitrageReport.calendarViolationCount} calendar
+                </div>
+              </div>
+            )}
 
             {activeMode === 'IMPLIED_VOL_SURFACE' && (
               <div style={{ fontSize: 10, lineHeight: 1.45 }}>

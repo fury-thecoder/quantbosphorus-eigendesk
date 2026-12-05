@@ -6,6 +6,7 @@ export type SurfaceMode =
 
 export type ColorPalette = 'EIGEN_CYAN' | 'VIRIDIS' | 'INFERNO' | 'EMERALD_CRIMSON';
 export type GreeksMetric = 'PNL' | 'GAMMA' | 'VEGA';
+export type VolShaderOverlayMode = 'IMPLIED_VOL' | 'DUPIRE_LOCAL_VOL' | 'ARBITRAGE_HEATMAP';
 
 export interface EigenDesk3DOptions {
   surfaceMode: SurfaceMode;
@@ -15,6 +16,7 @@ export interface EigenDesk3DOptions {
   showSliceDrawer: boolean;
   autoRotate: boolean;
   greeksMetric: GreeksMetric;
+  volShaderMode?: VolShaderOverlayMode;
 }
 
 export const DEFAULT_EIGENDESK3D_OPTIONS: EigenDesk3DOptions = {
@@ -25,5 +27,6 @@ export const DEFAULT_EIGENDESK3D_OPTIONS: EigenDesk3DOptions = {
   showSliceDrawer: true,
   autoRotate: false,
   greeksMetric: 'PNL',
+  volShaderMode: 'IMPLIED_VOL',
 };
 

@@ -152,6 +152,53 @@ export interface SviSliceFit {
   fittedIvs: number[];
 }
 
+export interface EssviParams {
+  rho: number; // (-1, 1) spot-vol skew correlation
+  eta: number; // > 0 wing slope scale
+  gamma: number; // (0, 1) power-law decay exponent
+  thetaCurve: number[]; // ATM total variances theta_t = sigma_ATM^2 * T (monotone increasing)
+  dThetaDtCurve: number[]; // Analytical PCHIP slopes d(theta_t)/dT >= 0 at each maturity
+  maturitiesYears: number[]; // T_0 < T_1 < ... < T_{M-1}
+}
+
+export interface StaticArbitrageNode {
+  maturityIndex: number;
+  strikeIndex: number;
+  logMoneyness: number;
+  maturityYears: number;
+  totalVariance: number;
+  durrlemanG: number;
+  partialWT: number;
+  butterflyViolation: boolean; // g(k) < 0
+  calendarViolation: boolean; // partial_w / partial_T < 0
+  violationScore: number; // 0 when arbitrage-free, > 0 severity when violated
+}
+
+export interface StaticArbitrageGridReport {
+  isArbitrageFree: boolean;
+  butterflyViolationCount: number;
+  calendarViolationCount: number;
+  minDurrlemanG: number;
+  minPartialWT: number;
+  durrlemanGMatrix: number[][];
+  partialWTMatrix: number[][];
+  violationHeatmapMatrix: number[][]; // 0 = clean, > 0 = violation magnitude for 3D crimson shader
+  flaggedNodes: StaticArbitrageNode[];
+}
+
+export interface EssviSurfaceResult {
+  params: EssviParams;
+  essviIvMatrix: number[][]; // [maturityIdx][strikeIdx] decimal IV
+  essviTotalVarianceMatrix: number[][]; // w(k, theta_t)
+  dupireLocalVolMatrix: number[][]; // sigma_loc(K, T) decimal local vol
+  dupireLocalVarianceMatrix: number[][]; // sigma_loc^2(K, T)
+  essviArbitrageReport: StaticArbitrageGridReport; // verified on calibrated eSSVI surface (g >= 0, dw/dT >= 0)
+  marketArbitrageReport: StaticArbitrageGridReport; // verified on raw/input quote grid (flags g < 0 or dw/dT < 0)
+  rmseIv: number;
+  wasmAccelerated: boolean;
+  computeMicros: number;
+}
+
 export interface VolatilitySurfaceData {
   symbol: string;
   spotPrice: number;
@@ -164,6 +211,10 @@ export interface VolatilitySurfaceData {
   slices: SviSliceFit[];
   arbitrageFlags: ArbitrageFlag[];
   feedStatus: FeedConnectionStatus;
+  essvi?: EssviSurfaceResult;
+  dupireLocalVolMatrix?: number[][];
+  durrlemanGMatrix?: number[][];
+  arbitrageHeatmapMatrix?: number[][];
 }
 
 export interface YieldCurveSurfaceData {

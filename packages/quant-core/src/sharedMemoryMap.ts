@@ -9,10 +9,11 @@
  *   Region 1 [  128 ..   383] ( 256 B): Float64Array(32) — Live Microstructure & Risk Telemetry
  *   Region 2 [  384 ..  1343] ( 960 B): Float64Array(120)— Top-30 Bid [px,qty] + Top-30 Ask [px,qty]
  *   Region 3 [ 1344 ..  3391] (2048 B): Float64Array(256)— Volatility & WASM-Calibrated SVI Matrices
- *   Region 4 [ 3392 .. 16383] (12992B): Float64Array(1624)— Worker <-> WASM Staging Scratch Slab
+ *   Region 4 [ 3392 ..  8511] (5120 B): Float64Array(640)— eSSVI + Dupire Local Vol + Static-Arbitrage Surfaces
+ *   Region 5 [ 8512 .. 16383] (7872 B): Float64Array(984)— Worker <-> WASM Staging Scratch Slab
  */
 
-import { OrderBookLevel, SviParams } from './types';
+import { EssviSurfaceResult, OrderBookLevel, SviParams } from './types';
 
 export const EIGENDESK_SAB_BYTES = 16384;
 
@@ -37,8 +38,23 @@ export const SAB_SVI_FIT_IV_IDX = 128; // [128..223] (max 96 cells)
 export const SAB_SVI_PARAMS_IDX = 224; // [224..255] (up to 5 slices x 6 scalars: a,b,rho,m,sigma,rmse)
 export const SAB_SVI_PARAMS_STRIDE = 6;
 
-export const SAB_REGION_SCRATCH_OFFSET = 3392;
-export const SAB_REGION_SCRATCH_LEN = (EIGENDESK_SAB_BYTES - SAB_REGION_SCRATCH_OFFSET) / 8; // 1624 Float64
+export const SAB_REGION_ESSVI_OFFSET = 3392; // 64-byte aligned (53 * 64)
+export const SAB_REGION_ESSVI_LEN = 640; // Float64 (5120 B)
+export const SAB_ESSVI_MAX_ROWS = 16;
+export const SAB_ESSVI_MAX_COLS = 16;
+export const SAB_ESSVI_MAX_CELLS = 96;
+export const SAB_ESSVI_HEADER_IDX = 0; // [0..15]: rho, eta, gamma, rmseIv, minG, minDwDt, butterflyCount, calendarCount
+export const SAB_ESSVI_THETA_IDX = 16; // [16..31]
+export const SAB_ESSVI_DTHETA_IDX = 32; // [32..47]
+export const SAB_ESSVI_TOTAL_VAR_IDX = 48; // [48..143]
+export const SAB_ESSVI_IV_IDX = 144; // [144..239]
+export const SAB_ESSVI_LOCAL_VOL_IDX = 240; // [240..335]
+export const SAB_ESSVI_G_IDX = 336; // [336..431]
+export const SAB_ESSVI_DWDT_IDX = 432; // [432..527]
+export const SAB_ESSVI_HEATMAP_IDX = 528; // [528..623]
+
+export const SAB_REGION_SCRATCH_OFFSET = 8512; // 64-byte aligned (133 * 64)
+export const SAB_REGION_SCRATCH_LEN = (EIGENDESK_SAB_BYTES - SAB_REGION_SCRATCH_OFFSET) / 8; // 984 Float64
 
 /** Int32 control register indices inside Region 0. */
 export const CTRL = {
@@ -54,6 +70,8 @@ export const CTRL = {
   SPOOF_CODE: 9, // 0=NONE, 1=BID_WALL_SPOOF, 2=ASK_WALL_SPOOF, 3=TOXIC_SWEEP, 4=LIQUIDITY_VACUUM
   BID_COUNT: 10,
   ASK_COUNT: 11,
+  ESSVI_ROWS: 12,
+  ESSVI_COLS: 13,
 } as const;
 
 export const STATUS_BIT = {
@@ -64,6 +82,7 @@ export const STATUS_BIT = {
   WASM_SVI: 1 << 4,
   SAB_SHARED: 1 << 5,
   GLOBAL_EXECUTION_PAUSED: 1 << 6,
+  ESSVI_DUPIRE: 1 << 7,
 } as const;
 
 export const WORKER_CMD = {
@@ -113,6 +132,7 @@ export interface SharedMarketMemoryViews {
   readonly telem: Float64Array;
   readonly lob: Float64Array;
   readonly svi: Float64Array;
+  readonly essvi: Float64Array;
   readonly scratch: Float64Array;
 }
 
@@ -195,6 +215,7 @@ export function createSharedMemoryViews(
     telem: new Float64Array(buffer, SAB_REGION_TELEM_OFFSET, SAB_REGION_TELEM_LEN),
     lob: new Float64Array(buffer, SAB_REGION_LOB_OFFSET, SAB_REGION_LOB_LEN),
     svi: new Float64Array(buffer, SAB_REGION_SVI_OFFSET, SAB_REGION_SVI_LEN),
+    essvi: new Float64Array(buffer, SAB_REGION_ESSVI_OFFSET, SAB_REGION_ESSVI_LEN),
     scratch: new Float64Array(buffer, SAB_REGION_SCRATCH_OFFSET, SAB_REGION_SCRATCH_LEN),
   };
 }
@@ -387,6 +408,96 @@ export function writeSviSurfaceToSharedMemory(
   }
 
   return commitSeqWrite(views);
+}
+
+/** Zero-copy Float64Array windows over the eSSVI region (all backed directly by `views.buffer`). */
+export interface ZeroCopyEssviSurfaceViews {
+  rows: number;
+  cols: number;
+  header: Float64Array; // rho, eta, gamma, rmseIv, minG, minDwDt, butterflyCount, calendarCount
+  thetaView: Float64Array;
+  dThetaDtView: Float64Array;
+  totalVarianceView: Float64Array;
+  impliedVolView: Float64Array;
+  dupireLocalVolView: Float64Array;
+  durrlemanGView: Float64Array;
+  partialWTView: Float64Array;
+  arbitrageHeatmapView: Float64Array;
+}
+
+/**
+ * Writes the calibrated eSSVI surface, analytical Dupire local vol, Durrleman g, dw/dT and the
+ * arbitrage violation heatmap into Region 4 under a SeqLock write section (row-major, stride = cols).
+ */
+export function writeEssviDupireToSharedMemory(
+  views: SharedMarketMemoryViews,
+  essvi: EssviSurfaceResult
+): number {
+  const rows = Math.min(SAB_ESSVI_MAX_ROWS, essvi.essviIvMatrix.length);
+  const cols = Math.min(SAB_ESSVI_MAX_COLS, essvi.essviIvMatrix[0]?.length ?? 0);
+  if (rows * cols > SAB_ESSVI_MAX_CELLS) {
+    throw new Error(`eSSVI grid ${rows}x${cols} exceeds SharedArrayBuffer 96-cell slot capacity.`);
+  }
+  beginSeqWrite(views);
+  const e = views.essvi;
+  const h = SAB_ESSVI_HEADER_IDX;
+  e[h] = essvi.params.rho;
+  e[h + 1] = essvi.params.eta;
+  e[h + 2] = essvi.params.gamma;
+  e[h + 3] = essvi.rmseIv;
+  e[h + 4] = essvi.marketArbitrageReport.minDurrlemanG;
+  e[h + 5] = essvi.marketArbitrageReport.minPartialWT;
+  e[h + 6] = essvi.marketArbitrageReport.butterflyViolationCount;
+  e[h + 7] = essvi.marketArbitrageReport.calendarViolationCount;
+  for (let r = 0; r < rows; r++) {
+    e[SAB_ESSVI_THETA_IDX + r] = essvi.params.thetaCurve[r] ?? 0;
+    e[SAB_ESSVI_DTHETA_IDX + r] = essvi.params.dThetaDtCurve[r] ?? 0;
+    for (let c = 0; c < cols; c++) {
+      const i = r * cols + c;
+      e[SAB_ESSVI_TOTAL_VAR_IDX + i] = essvi.essviTotalVarianceMatrix[r]?.[c] ?? 0;
+      e[SAB_ESSVI_IV_IDX + i] = essvi.essviIvMatrix[r]?.[c] ?? 0;
+      e[SAB_ESSVI_LOCAL_VOL_IDX + i] = essvi.dupireLocalVolMatrix[r]?.[c] ?? 0;
+      e[SAB_ESSVI_G_IDX + i] = essvi.marketArbitrageReport.durrlemanGMatrix[r]?.[c] ?? 1;
+      e[SAB_ESSVI_DWDT_IDX + i] = essvi.marketArbitrageReport.partialWTMatrix[r]?.[c] ?? 0;
+      e[SAB_ESSVI_HEATMAP_IDX + i] = essvi.marketArbitrageReport.violationHeatmapMatrix[r]?.[c] ?? 0;
+    }
+  }
+  views.ctrl[CTRL.ESSVI_ROWS] = rows;
+  views.ctrl[CTRL.ESSVI_COLS] = cols;
+  if (views.isShared) Atomics.or(views.ctrl, CTRL.STATUS_BITS, STATUS_BIT.ESSVI_DUPIRE);
+  else views.ctrl[CTRL.STATUS_BITS] |= STATUS_BIT.ESSVI_DUPIRE;
+  return commitSeqWrite(views);
+}
+
+/**
+ * Returns Float64Array windows that alias `views.buffer` directly (no copy, no JSON, no structured clone),
+ * sized to the currently committed rows x cols grid.
+ */
+export function getZeroCopyEssviSurfaceViews(views: SharedMarketMemoryViews): ZeroCopyEssviSurfaceViews {
+  const rows = Math.min(
+    SAB_ESSVI_MAX_ROWS,
+    Math.max(0, views.isShared ? Atomics.load(views.ctrl, CTRL.ESSVI_ROWS) : views.ctrl[CTRL.ESSVI_ROWS])
+  );
+  const cols = Math.min(
+    SAB_ESSVI_MAX_COLS,
+    Math.max(0, views.isShared ? Atomics.load(views.ctrl, CTRL.ESSVI_COLS) : views.ctrl[CTRL.ESSVI_COLS])
+  );
+  const cells = Math.min(SAB_ESSVI_MAX_CELLS, rows * cols);
+  const at = (idx: number, len: number): Float64Array =>
+    new Float64Array(views.buffer, SAB_REGION_ESSVI_OFFSET + idx * 8, len);
+  return {
+    rows,
+    cols,
+    header: at(SAB_ESSVI_HEADER_IDX, 8),
+    thetaView: at(SAB_ESSVI_THETA_IDX, rows),
+    dThetaDtView: at(SAB_ESSVI_DTHETA_IDX, rows),
+    totalVarianceView: at(SAB_ESSVI_TOTAL_VAR_IDX, cells),
+    impliedVolView: at(SAB_ESSVI_IV_IDX, cells),
+    dupireLocalVolView: at(SAB_ESSVI_LOCAL_VOL_IDX, cells),
+    durrlemanGView: at(SAB_ESSVI_G_IDX, cells),
+    partialWTView: at(SAB_ESSVI_DWDT_IDX, cells),
+    arbitrageHeatmapView: at(SAB_ESSVI_HEATMAP_IDX, cells),
+  };
 }
 
 /**

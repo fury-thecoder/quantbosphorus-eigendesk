@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { ColorPalette } from '../types';
+import { ZeroCopyEssviSurfaceViews } from '@quantbosphorus/quant-core';
+import { ColorPalette, VolShaderOverlayMode } from '../types';
 
 export interface SurfaceMarker3D {
   rowIdx: number;
@@ -26,6 +27,27 @@ export interface ThreeSurfaceViewportProps {
   highlightNegative?: boolean;
   paused?: boolean;
   onSelectRow?: (rowIdx: number) => void;
+  /** Vol-surface shader overlay (undefined for non-IV surfaces => default palette behaviour). */
+  shaderMode?: VolShaderOverlayMode;
+  onChangeShaderMode?: (mode: VolShaderOverlayMode) => void;
+  localVolZMatrix?: number[][];
+  durrlemanGMatrix?: number[][];
+  partialWTMatrix?: number[][];
+  arbitrageHeatmapMatrix?: number[][];
+  zeroCopyViews?: ZeroCopyEssviSurfaceViews;
+}
+
+export interface SurfaceVertexRgbParams {
+  normHeight: number;
+  palette: ColorPalette;
+  highlightNegative: boolean;
+  rawValue: number;
+  shaderMode: VolShaderOverlayMode;
+  durrlemanG?: number;
+  partialWT?: number;
+  violationScore?: number;
+  out: Float32Array;
+  offset: number;
 }
 
 const MAX_ROWS = 32;
@@ -76,6 +98,47 @@ function samplePaletteInto(t: number, palette: ColorPalette, out: Float32Array, 
   out[offset + 2] = 0.95 - 0.78 * u;
 }
 
+/**
+ * Writes one vertex RGB triple in place (zero allocation) for the active shader overlay:
+ *  - IMPLIED_VOL: palette ramp (negative values highlighted when requested)
+ *  - DUPIRE_LOCAL_VOL: cyan -> emerald -> amber thermal ramp
+ *  - ARBITRAGE_HEATMAP: crimson where g(k) < 0 or dw/dT < 0 (or violation score > 0), calm emerald-slate elsewhere
+ */
+export function computeSurfaceVertexRgb(p: SurfaceVertexRgbParams): void {
+  const { normHeight, out, offset } = p;
+  const c = Math.max(0, Math.min(1, normHeight));
+  if (p.shaderMode === 'DUPIRE_LOCAL_VOL') {
+    out[offset] = Math.min(1, 0.05 + 0.9 * Math.pow(c, 1.3));
+    out[offset + 1] = Math.min(1, 0.28 + 0.64 * Math.sin(c * Math.PI * 0.85));
+    out[offset + 2] = Math.max(0, 0.88 - 0.65 * c);
+    return;
+  }
+  if (p.shaderMode === 'ARBITRAGE_HEATMAP') {
+    const violated =
+      (p.durrlemanG !== undefined && p.durrlemanG < 0) ||
+      (p.partialWT !== undefined && p.partialWT < 0) ||
+      (p.violationScore !== undefined && p.violationScore > 0);
+    if (violated) {
+      const sev = Math.min(1, Math.max(0, (p.violationScore ?? 0) * 2));
+      out[offset] = 0.88 + 0.12 * sev;
+      out[offset + 1] = 0.08 * (1 - sev);
+      out[offset + 2] = 0.14 * (1 - sev);
+    } else {
+      out[offset] = 0.06;
+      out[offset + 1] = 0.36 + 0.28 * c;
+      out[offset + 2] = 0.42 + 0.2 * c;
+    }
+    return;
+  }
+  if (p.highlightNegative && p.rawValue < 0) {
+    out[offset] = 0.94;
+    out[offset + 1] = 0.27;
+    out[offset + 2] = 0.27;
+    return;
+  }
+  samplePaletteInto(c, p.palette, out, offset);
+}
+
 interface PreallocatedSurfacePipeline {
   renderer: THREE.WebGLRenderer;
   scene: THREE.Scene;
@@ -120,6 +183,13 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
   highlightNegative = false,
   paused = false,
   onSelectRow,
+  shaderMode,
+  onChangeShaderMode,
+  localVolZMatrix,
+  durrlemanGMatrix,
+  partialWTMatrix,
+  arbitrageHeatmapMatrix,
+  zeroCopyViews,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
@@ -361,9 +431,19 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
 
     let zMin = Infinity;
     let zMax = -Infinity;
+    const zc = zeroCopyViews && zeroCopyViews.rows === rows && zeroCopyViews.cols === cols ? zeroCopyViews : undefined;
+    const useLocalVol =
+      shaderMode === 'DUPIRE_LOCAL_VOL' && Boolean(zc || (localVolZMatrix && localVolZMatrix.length >= rows));
+    const heightAt = (r: number, c: number): number => {
+      if (useLocalVol) {
+        if (zc) return zc.dupireLocalVolView[r * cols + c] * 100;
+        return (localVolZMatrix?.[r]?.[c] ?? 0) * 100;
+      }
+      return zMatrix[r]?.[c] ?? 0;
+    };
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
-        const v = zMatrix[r][c];
+        const v = heightAt(r, c);
         if (v < zMin) zMin = v;
         if (v > zMax) zMax = v;
       }
@@ -379,7 +459,7 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
       const nz = (rows > 1 ? r / (rows - 1) - 0.5 : 0) * spanZ;
       for (let c = 0; c < cols; c++) {
         const nx = (cols > 1 ? c / (cols - 1) - 0.5 : 0) * spanX;
-        const val = zMatrix[r]?.[c] ?? zMin;
+        const val = heightAt(r, c);
         const norm = (val - zMin) / zSpan;
         const ny = norm * heightScale - 1.35;
 
@@ -387,13 +467,19 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
         gpu.mainPos[vPtr + 1] = ny;
         gpu.mainPos[vPtr + 2] = nz;
 
-        if (highlightNegative && val < 0) {
-          gpu.mainCol[vPtr] = 0.94;
-          gpu.mainCol[vPtr + 1] = 0.27;
-          gpu.mainCol[vPtr + 2] = 0.27;
-        } else {
-          samplePaletteInto(norm, palette, gpu.mainCol, vPtr);
-        }
+        const cellIdx = r * cols + c;
+        computeSurfaceVertexRgb({
+          normHeight: norm,
+          palette,
+          highlightNegative,
+          rawValue: val,
+          shaderMode: shaderMode ?? 'IMPLIED_VOL',
+          durrlemanG: zc ? zc.durrlemanGView[cellIdx] : durrlemanGMatrix?.[r]?.[c],
+          partialWT: zc ? zc.partialWTView[cellIdx] : partialWTMatrix?.[r]?.[c],
+          violationScore: zc ? zc.arbitrageHeatmapView[cellIdx] : arbitrageHeatmapMatrix?.[r]?.[c],
+          out: gpu.mainCol,
+          offset: vPtr,
+        });
 
         if (overlayZMatrix && overlayZMatrix[r]) {
           const ov = overlayZMatrix[r][c] ?? val;
@@ -450,7 +536,7 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
     gpu.mainGeo.computeBoundingSphere();
 
     gpu.wireMesh.visible = showWireframe;
-    gpu.overMesh.visible = Boolean(showOverlay && overlayZMatrix && overlayZMatrix.length === rows);
+    gpu.overMesh.visible = Boolean(showOverlay && !useLocalVol && overlayZMatrix && overlayZMatrix.length === rows);
     if (gpu.overMesh.visible) {
       gpu.overGeo.attributes.position.needsUpdate = true;
     }
@@ -460,7 +546,7 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
     gpu.markerInstanced.count = activeMarkers;
     for (let m = 0; m < activeMarkers; m++) {
       const mk = markers[m];
-      const val = zMatrix[mk.rowIdx]?.[mk.colIdx];
+      const val = mk.rowIdx < rows && mk.colIdx < cols ? heightAt(mk.rowIdx, mk.colIdx) : undefined;
       if (val === undefined) continue;
       const nx = (cols > 1 ? mk.colIdx / (cols - 1) - 0.5 : 0) * spanX;
       const nz = (rows > 1 ? mk.rowIdx / (rows - 1) - 0.5 : 0) * spanZ;
@@ -474,7 +560,22 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
     if (gpu.markerInstanced.instanceColor) {
       gpu.markerInstanced.instanceColor.needsUpdate = true;
     }
-  }, [zMatrix, overlayZMatrix, palette, showWireframe, showOverlay, markers, highlightNegative, paused]);
+  }, [
+    zMatrix,
+    overlayZMatrix,
+    palette,
+    showWireframe,
+    showOverlay,
+    markers,
+    highlightNegative,
+    paused,
+    shaderMode,
+    localVolZMatrix,
+    durrlemanGMatrix,
+    partialWTMatrix,
+    arbitrageHeatmapMatrix,
+    zeroCopyViews,
+  ]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     orbitRef.current.dragging = true;
@@ -512,8 +613,15 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
       const rowIdx = Math.round(rowFrac * (zMatrix.length - 1));
       const val = zMatrix[rowIdx]?.[colIdx];
       if (val !== undefined) {
+        const lv = localVolZMatrix?.[rowIdx]?.[colIdx];
+        const gv = durrlemanGMatrix?.[rowIdx]?.[colIdx];
+        const dw = partialWTMatrix?.[rowIdx]?.[colIdx];
+        const extra =
+          (lv !== undefined ? ` | σ_loc=${(lv * 100).toFixed(1)}%` : '') +
+          (gv !== undefined ? ` | g=${gv.toFixed(3)}` : '') +
+          (dw !== undefined ? ` | ∂w/∂T=${dw.toFixed(3)}` : '');
         setHoverText(
-          `${yLabels[rowIdx] || `R${rowIdx}`} × ${xLabels[colIdx] || `C${colIdx}`} = ${val.toFixed(2)}${zUnit}`
+          `${yLabels[rowIdx] || `R${rowIdx}`} × ${xLabels[colIdx] || `C${colIdx}`} = ${val.toFixed(2)}${zUnit}${extra}`
         );
         if (onSelectRow) onSelectRow(rowIdx);
       }
@@ -566,6 +674,43 @@ export const ThreeSurfaceViewport: React.FC<ThreeSurfaceViewportProps> = ({
       onWheel={handleWheel}
     >
       <div ref={mountRef} style={{ width: '100%', height: '100%' }} />
+      {onChangeShaderMode && (
+        <div
+          onPointerDown={(e) => e.stopPropagation()}
+          style={{ position: 'absolute', top: 8, right: 8, display: 'flex', gap: 4 }}
+        >
+          {(
+            [
+              ['IMPLIED_VOL', 'Implied Vol'],
+              ['DUPIRE_LOCAL_VOL', 'Dupire Local Vol'],
+              ['ARBITRAGE_HEATMAP', 'Arb Heatmap'],
+            ] as Array<[VolShaderOverlayMode, string]>
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => onChangeShaderMode(mode)}
+              style={{
+                background:
+                  shaderMode === mode
+                    ? mode === 'ARBITRAGE_HEATMAP'
+                      ? 'rgba(220, 20, 60, 0.35)'
+                      : 'rgba(56, 189, 248, 0.25)'
+                    : 'rgba(9, 14, 24, 0.82)',
+                border: `1px solid ${shaderMode === mode ? (mode === 'ARBITRAGE_HEATMAP' ? '#dc143c' : '#38bdf8') : '#334155'}`,
+                color: shaderMode === mode ? '#f8fafc' : '#94a3b8',
+                borderRadius: 4,
+                padding: '2px 7px',
+                fontSize: 10,
+                cursor: 'pointer',
+                fontFamily: 'ui-monospace, monospace',
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
       {hoverText && (
         <div
           style={{

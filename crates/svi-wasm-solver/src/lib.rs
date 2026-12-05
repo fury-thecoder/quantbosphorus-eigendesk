@@ -41,6 +41,60 @@ pub fn durrleman_g(k: f64, a: f64, b: f64, rho: f64, m: f64, sigma: f64) -> f64 
     t1 * t1 - 0.25 * wp * wp * (1.0 / w + 0.25) + 0.5 * wpp
 }
 
+// ---------------------------------------------------------------------------------------------
+// eSSVI (Gatheral-Jacquier extended surface SVI) + analytical Dupire local variance
+//   w(k, theta) = theta/2 * (1 + rho*phi*k + sqrt((phi*k + rho)^2 + 1 - rho^2))
+//   phi(theta)  = eta / (theta^gamma * (1 + theta)^(1 - gamma))
+// ---------------------------------------------------------------------------------------------
+
+/// Power-law curvature function phi(theta).
+#[inline(always)]
+pub fn essvi_phi(theta: f64, eta: f64, gamma: f64) -> f64 {
+    let th = theta.max(1e-9);
+    eta / (th.powf(gamma) * (1.0 + th).powf(1.0 - gamma))
+}
+
+/// eSSVI total implied variance w(k, theta).
+#[inline(always)]
+pub fn essvi_total_variance(k: f64, theta: f64, rho: f64, eta: f64, gamma: f64) -> f64 {
+    let phi = essvi_phi(theta, eta, gamma);
+    let z = phi * k;
+    0.5 * theta * (1.0 + rho * z + ((z + rho) * (z + rho) + 1.0 - rho * rho).sqrt())
+}
+
+/// Analytical Durrleman density g(k) for the eSSVI slice at ATM variance `theta`.
+pub fn essvi_durrleman_g(k: f64, theta: f64, rho: f64, eta: f64, gamma: f64) -> f64 {
+    let phi = essvi_phi(theta, eta, gamma);
+    let omr2 = 1.0 - rho * rho;
+    let z = phi * k;
+    let q = ((z + rho) * (z + rho) + omr2).sqrt();
+    let w = (0.5 * theta * (1.0 + rho * z + q)).max(1e-6);
+    let wp = 0.5 * theta * phi * (rho + (z + rho) / q);
+    let wpp = 0.5 * theta * phi * phi * omr2 / (q * q * q);
+    let t1 = 1.0 - k * wp / (2.0 * w);
+    t1 * t1 - 0.25 * wp * wp * (1.0 / w + 0.25) + 0.5 * wpp
+}
+
+/// Dupire local variance in log-moneyness coordinates, sigma_loc^2 = (dw/dT) / g(k),
+/// with dw/dT = (dw/dtheta) * theta'(T) evaluated in closed form (no finite differences).
+pub fn essvi_dupire_local_variance(
+    k: f64,
+    theta: f64,
+    d_theta_dt: f64,
+    rho: f64,
+    eta: f64,
+    gamma: f64,
+) -> f64 {
+    let phi = essvi_phi(theta, eta, gamma);
+    let z = phi * k;
+    let q = ((z + rho) * (z + rho) + 1.0 - rho * rho).sqrt();
+    let alpha = (1.0 - gamma) / (1.0 + theta);
+    let dw_dtheta =
+        0.5 * (1.0 + alpha * rho * z + (alpha * z * z + rho * z * (1.0 + alpha) + 1.0) / q);
+    let g = essvi_durrleman_g(k, theta, rho, eta, gamma);
+    (dw_dtheta * d_theta_dt).max(1e-8) / g.max(1e-5)
+}
+
 /// Enforces Gatheral's static no-arbitrage parameter constraints:
 ///   b > 0, |rho| < 1, sigma > 0, and min_k w(k) = a + b*sigma*sqrt(1 - rho^2) > 0.
 #[inline(always)]
