@@ -18,6 +18,7 @@ import {
   encodeBinanceSbeDepthFrame,
   FeedConnectionStatus,
   getCurrentShockState,
+  isGlobalExecutionActive,
   MicrostructureAiResult,
   OnlineIsolationForest,
   OrderBookSnapshot,
@@ -26,7 +27,9 @@ import {
   RegimePreset,
   runWalkForwardBacktest,
   StressShockState,
+  subscribeGlobalExecution,
   subscribeQuantShock,
+  updateGlobalMarketContext,
   VolatilitySurfaceData,
 } from '@quantbosphorus/quant-core';
 import { LivePublicFeedHub } from './liveFeedHub';
@@ -101,15 +104,22 @@ export class QuantBosphorusDataSource extends DataSourceApi<QuantQuery, QuantDat
       // Emit immediately so Grafana renders panels in <50ms with zero empty state
       emitSnapshot();
 
-      const timer = setInterval(emitSnapshot, tickMs);
+      const timer = setInterval(() => {
+        if (isGlobalExecutionActive()) return;
+        emitSnapshot();
+      }, tickMs);
       const unsubShock = subscribeQuantShock((nextShock) => {
         currentShock = nextShock;
-        emitSnapshot();
+        if (!isGlobalExecutionActive()) emitSnapshot();
+      });
+      const unsubGlobalExec = subscribeGlobalExecution((st) => {
+        if (!st.active) emitSnapshot();
       });
 
       return () => {
         clearInterval(timer);
         unsubShock();
+        unsubGlobalExec();
         if (releaseWs) {
           releaseWs();
         }
@@ -217,6 +227,12 @@ export class QuantBosphorusDataSource extends DataSourceApi<QuantQuery, QuantDat
         ai.isolationAnomalyScore = this.cachedWorkerIsoScore;
       }
       this.prevOrderBook = lob;
+      updateGlobalMarketContext({
+        symbol,
+        spotPrice: lob.midPrice,
+        orderBook: lob,
+        microstructureAi: ai,
+      });
 
       const frame = new MutableDataFrame({
         refId: q.refId,
@@ -524,6 +540,11 @@ export class QuantBosphorusDataSource extends DataSourceApi<QuantQuery, QuantDat
         : rawVolSurface;
     const yieldCurve = this.simulator.generateYieldCurveSurface(activeRegime, shock, feedStatus);
     const atmVol = volSurface.rawIvMatrix[1]?.[3] || 0.55;
+    updateGlobalMarketContext({
+      symbol,
+      spotPrice: volSurface.spotPrice,
+      volSurface,
+    });
     const greeksLandscape = computeGreeksRiskLandscape(volSurface.spotPrice, atmVol);
     const lobCanyon = this.simulator.generateLobCanyon();
 

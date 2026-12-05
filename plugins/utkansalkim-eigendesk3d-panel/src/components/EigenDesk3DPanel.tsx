@@ -3,21 +3,15 @@ import { PanelProps } from '@grafana/data';
 import {
   AuthorBadge,
   computeGreeksRiskLandscape,
-  deployIcebergOrder,
-  ExecutionCockpitState,
   FeedConnectionStatus,
   getCurrentShockState,
-  getExecutionCockpitState,
   GreeksLandscapeData,
+  isGlobalExecutionActive,
   LobCanyonData,
-  markExecutionPositionToMarket,
   QuantMarketSimulator,
-  resetKillSwitch,
   StressShockState,
-  subscribeExecutionMode,
+  subscribeGlobalExecution,
   subscribeQuantShock,
-  toggleExecutionMode,
-  triggerKillSwitch,
   VolatilitySurfaceData,
   YieldCurveSurfaceData,
 } from '@quantbosphorus/quant-core';
@@ -38,7 +32,7 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
   const [selectedSliceRow, setSelectedSliceRow] = useState<number>(1);
   const [greeksMetric, setGreeksMetric] = useState<GreeksMetric>(opts.greeksMetric);
   const [shock, setShock] = useState<StressShockState>(getCurrentShockState);
-  const [execState, setExecState] = useState<ExecutionCockpitState>(getExecutionCockpitState);
+  const [globalPaused, setGlobalPaused] = useState<boolean>(isGlobalExecutionActive);
   const fallbackSimRef = useRef<QuantMarketSimulator | null>(null);
 
   useEffect(() => {
@@ -54,7 +48,7 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
   }, [eventBus]);
 
   useEffect(() => {
-    return subscribeExecutionMode((next) => setExecState(next), eventBus);
+    return subscribeGlobalExecution((next) => setGlobalPaused(next.active), eventBus);
   }, [eventBus]);
 
   // Extract structured surface payloads from QuantBosphorus DataSource OR fallback simulator (e.g. when using TestData)
@@ -102,12 +96,6 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
   }, [data.series, shock]);
 
   const { volSurface, yieldCurve, greeksLandscape, lobCanyon, feedStatus } = surfaceBundle;
-
-  useEffect(() => {
-    if (volSurface.spotPrice > 0) {
-      markExecutionPositionToMarket(volSurface.spotPrice, eventBus);
-    }
-  }, [volSurface.spotPrice, eventBus]);
 
   // Build active 3D matrix + markers + 2D slice data
   const viewData = useMemo(() => {
@@ -316,23 +304,6 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-          <button
-            type="button"
-            onClick={() => toggleExecutionMode(undefined, eventBus)}
-            style={{
-              background: execState.executionMode ? 'rgba(239, 68, 68, 0.25)' : 'rgba(16, 185, 129, 0.16)',
-              border: execState.executionMode ? '1px solid #ef4444' : '1px solid #10b981',
-              color: execState.executionMode ? '#fca5a5' : '#6ee7b7',
-              borderRadius: 4,
-              padding: '2px 7px',
-              fontSize: 10,
-              fontWeight: 700,
-              cursor: 'pointer',
-              fontFamily: 'ui-monospace, monospace',
-            }}
-          >
-            {execState.executionMode ? '⚡ EXEC: ON (0-GPU)' : '⚡ EXEC: OFF'}
-          </button>
           {volSurface.arbitrageFlags.length > 0 && activeMode === 'IMPLIED_VOL_SURFACE' && (
             <span
               style={{
@@ -361,7 +332,7 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
         </div>
       </div>
 
-      {/* Main 3D Viewport (kept mounted; hidden + rAF paused in Execution Mode) + Combat Schematic HUD */}
+      {/* Main 3D Viewport (suspended via Global Execution Switch when active) + Synchronized 2D Slice Inspector */}
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         <div style={{ position: 'relative', width: viewportW, height: viewportH }}>
           <ThreeSurfaceViewport
@@ -379,159 +350,25 @@ export const EigenDesk3DPanel: React.FC<Props> = ({ data, width, height, options
             cameraPreset={cameraPreset}
             markers={viewData.markers}
             highlightNegative={viewData.highlightNegative}
-            paused={execState.executionMode}
+            paused={globalPaused}
             onSelectRow={setSelectedSliceRow}
           />
-          {execState.executionMode && (
-            <div
-              style={{
-                width: viewportW,
-                height: viewportH,
-                background: '#050911',
-                padding: 10,
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                gap: 8,
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                overflowY: 'auto',
-                boxSizing: 'border-box',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid rgba(239,68,68,0.35)', paddingBottom: 6 }}>
-                <span style={{ fontSize: 11, fontWeight: 700, color: '#f87171' }}>
-                  COMBAT EXECUTION SCHEMATIC — 3D GPU PAUSED (0% RENDER LOAD • SAB HOT-PATH LIVE)
-                </span>
-                <span style={{ fontSize: 10, color: '#34d399' }}>
-                  RTT {execState.lastExecLatencyMs.toFixed(1)}ms • Dead-Man {(execState.cancelAllAfterMs / 1000).toFixed(0)}s
-                </span>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 6, fontSize: 10 }}>
-                <div style={{ background: '#0b1220', border: '1px solid #1e293b', borderRadius: 4, padding: '5px 7px' }}>
-                  <div style={{ color: '#64748b', fontSize: 9 }}>SPOT / ATM IV</div>
-                  <div style={{ color: '#f8fafc', fontWeight: 700 }}>
-                    ${volSurface.spotPrice.toFixed(1)} / {((volSurface.rawIvMatrix[1]?.[3] || 0.55) * 100).toFixed(1)}%
-                  </div>
-                </div>
-                <div style={{ background: '#0b1220', border: '1px solid #1e293b', borderRadius: 4, padding: '5px 7px' }}>
-                  <div style={{ color: '#64748b', fontSize: 9 }}>ACTIVE POS / ENTRY</div>
-                  <div style={{ color: execState.activePositionQty >= 0 ? '#34d399' : '#f87171', fontWeight: 700 }}>
-                    {execState.activePositionQty >= 0 ? '+' : ''}{execState.activePositionQty.toFixed(2)} @ ${execState.entryPrice.toFixed(0)}
-                  </div>
-                </div>
-                <div style={{ background: '#0b1220', border: '1px solid #1e293b', borderRadius: 4, padding: '5px 7px' }}>
-                  <div style={{ color: '#64748b', fontSize: 9 }}>NET PNL (UNR / REAL)</div>
-                  <div style={{ color: execState.unrealizedPnlUsd + execState.realizedPnlUsd >= 0 ? '#34d399' : '#f87171', fontWeight: 700 }}>
-                    ${(execState.unrealizedPnlUsd + execState.realizedPnlUsd).toFixed(0)}
-                  </div>
-                </div>
-                <div style={{ background: '#0b1220', border: '1px solid #1e293b', borderRadius: 4, padding: '5px 7px' }}>
-                  <div style={{ color: '#64748b', fontSize: 9 }}>SVI THRESH / MAX DD</div>
-                  <div style={{ color: '#fbbf24', fontWeight: 700 }}>
-                    |Δv|&gt;{execState.sviThresholdPts.toFixed(1)}v • ${(execState.maxDrawdownUsd / 1000).toFixed(0)}K
-                  </div>
-                </div>
-              </div>
-
-              <div style={{ flex: 1, background: '#080e1a', border: '1px solid #1e293b', borderRadius: 4, padding: 8, overflowY: 'auto' }}>
-                <div style={{ fontSize: 10, color: '#38bdf8', fontWeight: 700, marginBottom: 4 }}>
-                  WASM SVI ARBITRAGE SIGNALS (|Δv| ≥ {execState.sviThresholdPts.toFixed(1)}v) • BOOK Δ={greeksLandscape.netDelta.toFixed(2)} Γ={greeksLandscape.netGamma.toFixed(2)} ν={greeksLandscape.netVega.toFixed(1)}
-                </div>
-                {volSurface.arbitrageFlags.filter((f) => Math.abs(f.residualIvPts) >= execState.sviThresholdPts).length === 0 ? (
-                  <div style={{ fontSize: 10, color: '#94a3b8' }}>
-                    All strikes within ±{execState.sviThresholdPts.toFixed(1)}v SVI arbitrage-free corridor.
-                  </div>
-                ) : (
-                  volSurface.arbitrageFlags
-                    .filter((f) => Math.abs(f.residualIvPts) >= execState.sviThresholdPts)
-                    .slice(0, 4)
-                    .map((f, i) => (
-                      <div key={i} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 10, padding: '3px 6px', marginBottom: 3, background: 'rgba(239,68,68,0.12)', borderLeft: '2px solid #ef4444' }}>
-                        <span>
-                          {f.maturityLabel} K=${Math.round(f.strike)} ({Math.round(f.moneyness * 100)}%) • {f.type} ({f.residualIvPts >= 0 ? '+' : ''}{f.residualIvPts.toFixed(1)}v)
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            deployIcebergOrder(
-                              {
-                                side: f.residualIvPts > 0 ? 'SELL' : 'BUY',
-                                totalQty: 0.5,
-                                clipQty: 0.1,
-                                refPrice: volSurface.spotPrice,
-                              },
-                              eventBus
-                            )
-                          }
-                          style={{ background: '#0c4a6e', border: '1px solid #38bdf8', color: '#e0f2fe', borderRadius: 3, padding: '1px 6px', fontSize: 9, cursor: 'pointer' }}
-                        >
-                          {f.residualIvPts > 0 ? 'SELL ICEBERG' : 'BUY ICEBERG'}
-                        </button>
-                      </div>
-                    ))
-                )}
-              </div>
-
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 9, color: execState.killSwitchTripped ? '#fca5a5' : '#94a3b8' }}>
-                  {execState.lastOrderNote}
-                </span>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      deployIcebergOrder(
-                        { side: 'BUY', totalQty: 0.25, clipQty: 0.05, refPrice: volSurface.spotPrice },
-                        eventBus
-                      )
-                    }
-                    style={{ background: '#064e3b', border: '1px solid #10b981', color: '#a7f3d0', borderRadius: 4, padding: '2px 8px', fontSize: 10, cursor: 'pointer' }}
-                  >
-                    +0.25 ICEBERG BUY
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      execState.killSwitchTripped
-                        ? resetKillSwitch(eventBus)
-                        : triggerKillSwitch('OPERATOR_PANIC', eventBus)
-                    }
-                    style={{
-                      background: execState.killSwitchTripped ? '#334155' : '#7f1d1d',
-                      border: '1px solid #ef4444',
-                      color: '#fecaca',
-                      borderRadius: 4,
-                      padding: '2px 8px',
-                      fontSize: 10,
-                      fontWeight: 700,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {execState.killSwitchTripped ? 'RE-ARM ROUTER' : 'KILL SWITCH'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )}
-          {!execState.executionMode && (
-            <div
-              style={{
-                position: 'absolute',
-                bottom: 6,
-                left: 10,
-                fontSize: 10,
-                color: '#cbd5e1',
-                fontFamily: 'ui-monospace, monospace',
-                background: 'rgba(6, 11, 20, 0.72)',
-                padding: '2px 6px',
-                borderRadius: 3,
-                pointerEvents: 'none',
-              }}
-            >
-              {viewData.title}
-            </div>
-          )}
+          <div
+            style={{
+              position: 'absolute',
+              bottom: 6,
+              left: 10,
+              fontSize: 10,
+              color: '#cbd5e1',
+              fontFamily: 'ui-monospace, monospace',
+              background: 'rgba(6, 11, 20, 0.72)',
+              padding: '2px 6px',
+              borderRadius: 3,
+              pointerEvents: 'none',
+            }}
+          >
+            {viewData.title}
+          </div>
         </div>
 
         {showDrawer && (

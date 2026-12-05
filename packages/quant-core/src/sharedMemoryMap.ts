@@ -63,8 +63,7 @@ export const STATUS_BIT = {
   DERIBIT_OPT: 1 << 3,
   WASM_SVI: 1 << 4,
   SAB_SHARED: 1 << 5,
-  EXECUTION_COMBAT_MODE: 1 << 6,
-  KILL_SWITCH_TRIPPED: 1 << 7,
+  GLOBAL_EXECUTION_PAUSED: 1 << 6,
 } as const;
 
 export const WORKER_CMD = {
@@ -104,12 +103,6 @@ export const TELEM = {
   SVI_MAX_RESIDUAL_PTS: 17,
   SVI_ARB_COUNT: 18,
   WORKER_LOOP_US: 19,
-  ACTIVE_POS_QTY: 20,
-  UNREALIZED_PNL_USD: 21,
-  REALIZED_PNL_USD: 22,
-  EXEC_LATENCY_MS: 23,
-  SVI_THRESHOLD_PTS: 24,
-  MAX_DRAWDOWN_LIMIT_USD: 25,
 } as const;
 
 export interface SharedMarketMemoryViews {
@@ -222,23 +215,23 @@ export function allocateEigenDeskSharedMemory(): SharedMarketMemoryViews {
   return views;
 }
 
-/** Sets or clears the atomic Execution Combat Mode bit inside SharedArrayBuffer Region 0. */
-export function setSharedExecutionModeBit(views: SharedMarketMemoryViews, enabled: boolean): void {
+/** Sets or clears the global diagram-suspension bit inside SharedArrayBuffer Region 0. */
+export function setGlobalExecutionPausedBit(views: SharedMarketMemoryViews, paused: boolean): void {
   if (views.isShared) {
-    if (enabled) Atomics.or(views.ctrl, CTRL.STATUS_BITS, STATUS_BIT.EXECUTION_COMBAT_MODE);
-    else Atomics.and(views.ctrl, CTRL.STATUS_BITS, ~STATUS_BIT.EXECUTION_COMBAT_MODE);
+    if (paused) Atomics.or(views.ctrl, CTRL.STATUS_BITS, STATUS_BIT.GLOBAL_EXECUTION_PAUSED);
+    else Atomics.and(views.ctrl, CTRL.STATUS_BITS, ~STATUS_BIT.GLOBAL_EXECUTION_PAUSED);
   } else {
-    if (enabled) views.ctrl[CTRL.STATUS_BITS] |= STATUS_BIT.EXECUTION_COMBAT_MODE;
-    else views.ctrl[CTRL.STATUS_BITS] &= ~STATUS_BIT.EXECUTION_COMBAT_MODE;
+    if (paused) views.ctrl[CTRL.STATUS_BITS] |= STATUS_BIT.GLOBAL_EXECUTION_PAUSED;
+    else views.ctrl[CTRL.STATUS_BITS] &= ~STATUS_BIT.GLOBAL_EXECUTION_PAUSED;
   }
 }
 
-/** Reads whether Execution Combat Mode is active in SharedArrayBuffer Region 0. */
-export function isSharedExecutionModeActive(views: SharedMarketMemoryViews): boolean {
+/** Reads whether the Global Execution Switch has paused background diagrams in SharedArrayBuffer. */
+export function isGlobalExecutionPausedInSab(views: SharedMarketMemoryViews): boolean {
   const bits = views.isShared
     ? Atomics.load(views.ctrl, CTRL.STATUS_BITS)
     : views.ctrl[CTRL.STATUS_BITS];
-  return (bits & STATUS_BIT.EXECUTION_COMBAT_MODE) !== 0;
+  return (bits & STATUS_BIT.GLOBAL_EXECUTION_PAUSED) !== 0;
 }
 
 /** Begins a SeqLock write section (transitions CTRL.SEQLOCK from even -> odd). */

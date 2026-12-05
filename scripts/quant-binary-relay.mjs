@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { encode as msgpackEncode } from '@msgpack/msgpack';
 import { Worker } from 'node:worker_threads';
@@ -84,7 +85,102 @@ const encoderWorkerCode = `
 
 const encoderWorker = new Worker(encoderWorkerCode, { eval: true, workerData: { sab } });
 
-const wss = new WebSocketServer({ host: '127.0.0.1', port: PORT });
+async function fetchJsonTimed(url, timeoutMs = 2400) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function fetchWebNewsHeadlines(symbol) {
+  const base = symbol.replace(/USDT$/i, '');
+  const topic =
+    base === 'BTC' ? 'Bitcoin BTC' : base === 'ETH' ? 'Ethereum ETH' : base === 'SOL' ? 'Solana SOL' : base;
+  // Primary: Google News RSS (fresh web market catalysts, zero API key)
+  try {
+    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(
+      `${topic} crypto market when:1d`
+    )}&hl=en-US&gl=US&ceid=US:en`;
+    const res = await fetch(rssUrl, { signal: AbortSignal.timeout(2400) });
+    if (res.ok) {
+      const xml = await res.text();
+      const items = [];
+      const itemRe = /<item>[\s\S]*?<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>[\s\S]*?(?:<source[^>]*>([\s\S]*?)<\/source>)?[\s\S]*?<\/item>/g;
+      let m;
+      while ((m = itemRe.exec(xml)) !== null && items.length < 5) {
+        const title = String(m[1] || '')
+          .replace(/&amp;/g, '&')
+          .replace(/&quot;/g, '"')
+          .replace(/&#39;/g, "'")
+          .replace(/\s+/g, ' ')
+          .trim();
+        const source = String(m[2] || 'Web News').trim();
+        if (title.length > 8) items.push({ title, source });
+      }
+      if (items.length > 0) return items;
+    }
+  } catch {
+    // fall through to CryptoCompare public news API
+  }
+  try {
+    const cc = await fetchJsonTimed('https://min-api.cryptocompare.com/data/v2/news/?lang=EN', 2400);
+    if (Array.isArray(cc?.Data)) {
+      return cc.Data.slice(0, 5).map((d) => ({
+        title: String(d.title || '').trim(),
+        source: String(d.source || 'CryptoCompare').trim(),
+      }));
+    }
+  } catch {
+    // ignore offline
+  }
+  return [];
+}
+
+const httpServer = http.createServer(async (req, res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+  if (parsedUrl.pathname === '/api/market-intel') {
+    const t0 = performance.now();
+    const rawSym = (parsedUrl.searchParams.get('symbol') || PAIR).toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const sym = rawSym.endsWith('USDT') ? rawSym : `${rawSym}USDT`;
+    const [tickerRes, klinesRes, depthRes, premRes, newsRes] = await Promise.allSettled([
+      fetchJsonTimed(`https://api.binance.com/api/v3/ticker/24hr?symbol=${sym}`),
+      fetchJsonTimed(`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=1m&limit=60`),
+      fetchJsonTimed(`https://api.binance.com/api/v3/depth?symbol=${sym}&limit=20`),
+      fetchJsonTimed(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${sym}`),
+      fetchWebNewsHeadlines(sym),
+    ]);
+
+    const body = {
+      ok: true,
+      symbol: sym,
+      fetchedAt: Date.now(),
+      serverLatencyMs: Number((performance.now() - t0).toFixed(2)),
+      spot24h: tickerRes.status === 'fulfilled' ? tickerRes.value : null,
+      klines1m: klinesRes.status === 'fulfilled' ? klinesRes.value : null,
+      depth20: depthRes.status === 'fulfilled' ? depthRes.value : null,
+      futuresMark: premRes.status === 'fulfilled' ? premRes.value : null,
+      latestFuturesOi,
+      webHeadlines: newsRes.status === 'fulfilled' ? newsRes.value : [],
+    };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+    return;
+  }
+
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('QuantBosphorus Binary Relay & Market/Web Intel API active.');
+});
+
+const wss = new WebSocketServer({ server: httpServer });
+httpServer.listen(PORT, '127.0.0.1');
 const clients = new Set();
 
 function broadcastBinary(u8) {
@@ -344,7 +440,7 @@ const shutdown = () => {
     // ignore
   }
   encoderWorker.terminate();
-  wss.close(() => process.exit(0));
+  wss.close(() => httpServer.close(() => process.exit(0)));
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

@@ -8,9 +8,11 @@ import {
   DerivativesFlowSuite,
   GexResult,
   HawkesFlowAnalysis,
+  isGlobalExecutionActive,
   LeadLagMatrixResult,
   LiquidationHeatmapFrame,
   StressShockState,
+  subscribeGlobalExecution,
   subscribeQuantShock,
   VenueId,
 } from '@quantbosphorus/quant-core';
@@ -721,8 +723,10 @@ const DerivativesFlowPanelInner: React.FC<Props> = ({ data, options, width, heig
   const [view, setView] = useState<DerivativesPanelView>(opts.defaultView);
   const [gexModel, setGexModel] = useState<DealerPositioningModel>(opts.gexModel);
   const [shock, setShock] = useState<StressShockState>(DEFAULT_SHOCK_STATE);
+  const [globalPaused, setGlobalPaused] = useState<boolean>(isGlobalExecutionActive);
 
   const fallbackSuiteRef = useRef<DerivativesFlowSuite | null>(null);
+  const frozenSnapshotRef = useRef<DerivativesFlowSnapshot | null>(null);
 
   useEffect(() => {
     setView(opts.defaultView);
@@ -736,6 +740,10 @@ const DerivativesFlowPanelInner: React.FC<Props> = ({ data, options, width, heig
     return subscribeQuantShock((next) => setShock(next));
   }, []);
 
+  useEffect(() => {
+    return subscribeGlobalExecution((next) => setGlobalPaused(next.active));
+  }, []);
+
   const incomingSnapshot = useMemo<DerivativesFlowSnapshot | null>(() => {
     const first = data?.series?.[0];
     const custom = first?.meta?.custom as { derivativesFlow?: DerivativesFlowSnapshot } | undefined;
@@ -743,7 +751,11 @@ const DerivativesFlowPanelInner: React.FC<Props> = ({ data, options, width, heig
   }, [data]);
 
   const snapshot = useMemo<DerivativesFlowSnapshot>(() => {
+    if (globalPaused && frozenSnapshotRef.current) {
+      return frozenSnapshotRef.current;
+    }
     if (incomingSnapshot && gexModel === incomingSnapshot.gex.model) {
+      frozenSnapshotRef.current = incomingSnapshot;
       return incomingSnapshot;
     }
     if (!fallbackSuiteRef.current) {
@@ -773,14 +785,15 @@ const DerivativesFlowPanelInner: React.FC<Props> = ({ data, options, width, heig
     });
     const localSnap = suite.computeSnapshot(nowE, incomingSnapshot?.hawkes.classification.isolationScore ?? 0.42, spot, 0.35);
     // When only GEX model was toggled interactively, keep live hawkes/heatmap/leadLag from datasource
-    if (incomingSnapshot) {
-      return {
-        ...incomingSnapshot,
-        gex: localSnap.gex,
-      };
-    }
-    return localSnap;
-  }, [incomingSnapshot, gexModel, shock]);
+    const finalSnap = incomingSnapshot
+      ? {
+          ...incomingSnapshot,
+          gex: localSnap.gex,
+        }
+      : localSnap;
+    frozenSnapshotRef.current = finalSnap;
+    return finalSnap;
+  }, [incomingSnapshot, gexModel, shock, globalPaused]);
 
   const tabs: Array<{ id: DerivativesPanelView; label: string }> = [
     { id: 'SPLIT_QUAD', label: 'QUAD OVERVIEW' },

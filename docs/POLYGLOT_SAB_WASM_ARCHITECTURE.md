@@ -90,28 +90,7 @@ sharedSviRegion.set(wasmOutIv.subarray(0, n), SAB_SVI_FIT_IV_IDX + row * cols);
 
 ---
 
-## 3. Dual-Mode Adaptive Cockpit Lifecycle (`Execution Mode: OFF` $\leftrightarrow$ `ON`)
-
-Controlled globally across all Grafana panels by [executionModeController.ts](../packages/quant-core/src/executionModeController.ts) and mirrored atomically into `SharedArrayBuffer` (`STATUS_BIT.EXECUTION_COMBAT_MODE = 1 << 6`, `STATUS_BIT.KILL_SWITCH_TRIPPED = 1 << 7`, and `TELEM[20..25]`):
-
-```mermaid
-stateDiagram-v2
-    [*] --> AnalysisMode : Default (Execution Mode = OFF)
-    AnalysisMode --> CombatMode : toggleExecutionMode(true)\n1. Atomics.or(EXECUTION_COMBAT_MODE)\n2. cancelAnimationFrame(rafId) on 3D panels\n3. CSS display:none (NO WebGL unmount!)
-    CombatMode --> AnalysisMode : toggleExecutionMode(false)\n1. Atomics.and(~EXECUTION_COMBAT_MODE)\n2. CSS display:block\n3. Flush latest SAB Float64Array -> GPU Float32Array\n4. Resume requestAnimationFrame on Frame 1
-    note right of CombatMode
-      Background Web Worker stays 100% live:
-      WS -> SAB -> WASM SVI & IsoForest
-      Zero GPU/CPU rendering overhead
-    end note
-```
-
-- **Zero Unmount / Zero Reconnect:** `ThreeSurfaceViewport`, `WebglDepthLadder`, and `ThreeMstNetwork` retain their pre-allocated WebGL contexts and `DynamicDrawUsage` `BufferGeometry` slabs in memory while `paused={true}` cancels `requestAnimationFrame` and applies `display: none`.
-- **Hot Path (`< 5ms`) vs. Cold Path (Async LLM):** Deterministic tools (`updateRiskLimits()`, `setSviThreshold()`, `deployIcebergOrder()`, `triggerKillSwitch()`) execute synchronously against the `SharedArrayBuffer` and hard-coded drawdown/rate-limit circuit breakers while any LLM reasoning stays strictly off the Hot Path.
-
----
-
-## 4. Linear-Memory WebAssembly Flat Isolation Forest (`isolationForestWasmBridge.ts`)
+## 3. Linear-Memory WebAssembly Flat Isolation Forest (`isolationForestWasmBridge.ts`)
 
 - **Why Bypass JS:** Walking 24 pointer-linked JS heap tree objects per order-book tick causes L1 cache misses and V8 GC pauses.
 - **Flat Memory Layout (`65,536` B Page 0):**
@@ -119,15 +98,5 @@ stateDiagram-v2
   - `[64 .. 319]` (`64 × i32`): Root node index per tree
   - `[320 .. 60,319]` (`1,500` nodes × `5 × f64 = 40 B/node`): `[split_attr, split_val, left_idx, right_idx, leaf_c]`
 - **Rust & Runtime WASM Entrypoints:** [crates/svi-wasm-solver/src/isolation_forest.rs](../crates/svi-wasm-solver/src/isolation_forest.rs) (`iso_score_forest_linear_mem`) and [packages/quant-core/src/isolationForestWasmBridge.ts](../packages/quant-core/src/isolationForestWasmBridge.ts) (`iso_avg_path_length`).
-
----
-
-## 5. Multi-Language Edge Micro-Proxy Blueprints (`bridges/`)
-
-1. **Bun Direct Execution Proxy ([bridges/bun-edge-execution-proxy.ts](../bridges/bun-edge-execution-proxy.ts)):**
-   - Separates Execution WebSockets (`Binance WebSocket API v3` with **Ed25519** signing + `Deribit WS API v2` with `public/set_heartbeat` & `private/enable_cancel_on_disconnect` dead-man's switch) from Market Data feeds.
-   - Communicates with the browser over binary `@msgpack/msgpack` frames and enforces server-side max-drawdown and sliding-window order rate circuit breakers.
-2. **Python QuantLib / scikit-learn Microservice ([bridges/python-quantlib-msgpack-bridge.py](../bridges/python-quantlib-msgpack-bridge.py)):**
-   - Async `websockets` + `msgpack` + `numpy` / `scikit-learn` server on `ws://127.0.0.1:3102` for optional offline/research model verification over binary MessagePack IPC.
 
 

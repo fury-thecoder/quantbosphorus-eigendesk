@@ -12,6 +12,7 @@ import {
   fetchLlmRiskBriefing,
   generateDeterministicRiskBriefing,
   getCurrentShockState,
+  isGlobalExecutionActive,
   MarketUniverse,
   MicrostructureAiResult,
   MonteCarloResult,
@@ -25,6 +26,7 @@ import {
   runWalkForwardBacktest,
   StochasticModelType,
   StressShockState,
+  subscribeGlobalExecution,
   subscribeQuantShock,
   VolatilitySurfaceData,
   YieldCurveSurfaceData,
@@ -82,6 +84,7 @@ const QuantLabAiPanelInner: React.FC<Props> = ({ data, width, height, options, e
   const [activeTab, setActiveTab] = useState<QuantLabTab>(opts.defaultTab);
   const [model, setModel] = useState<StochasticModelType>(opts.defaultModel);
   const [shock, setShock] = useState<StressShockState>(getCurrentShockState);
+  const [globalPaused, setGlobalPaused] = useState<boolean>(isGlobalExecutionActive);
   const [mcResult, setMcResult] = useState<MonteCarloResult | null>(null);
   const [hoverStepIdx, setHoverStepIdx] = useState<number | null>(null);
   const [llmBriefing, setLlmBriefing] = useState<RiskBriefingResult | null>(null);
@@ -94,6 +97,7 @@ const QuantLabAiPanelInner: React.FC<Props> = ({ data, width, height, options, e
   useEffect(() => setActiveTab(opts.defaultTab), [opts.defaultTab]);
   useEffect(() => setModel(opts.defaultModel), [opts.defaultModel]);
   useEffect(() => subscribeQuantShock((next) => setShock(next), eventBus), [eventBus]);
+  useEffect(() => subscribeGlobalExecution((next) => setGlobalPaused(next.active), eventBus), [eventBus]);
 
   useEffect(() => {
     workerBridgeRef.current = createMonteCarloWorkerBridge();
@@ -204,6 +208,7 @@ const QuantLabAiPanelInner: React.FC<Props> = ({ data, width, height, options, e
   const roundedVol = Number(effectiveVol.toFixed(2));
 
   useEffect(() => {
+    if (globalPaused) return;
     let cancelled = false;
     const mcConfig = {
       model,
@@ -228,7 +233,7 @@ const QuantLabAiPanelInner: React.FC<Props> = ({ data, width, height, options, e
     return () => {
       cancelled = true;
     };
-  }, [model, roundedSpot, roundedVol, opts.horizonDays, opts.numPaths, shock.rateShiftBps, shock.presetRegime, shock.spotShockPct, shock.volShockPts]);
+  }, [model, roundedSpot, roundedVol, opts.horizonDays, opts.numPaths, shock.rateShiftBps, shock.presetRegime, shock.spotShockPct, shock.volShockPts, globalPaused]);
 
   // Immediate synchronous fallback for first render before worker replies
   const activeMc = useMemo(() => {

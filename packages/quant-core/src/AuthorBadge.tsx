@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { GlobalExecutionPortalHost } from './GlobalExecutionPortal';
 import { FeedConnectionStatus, STUDENT_ATTRIBUTION } from './types';
 
 export interface AuthorBadgeProps {
@@ -36,6 +37,7 @@ export const AuthorBadge: React.FC<AuthorBadgeProps> = ({
 
   return (
     <>
+      <GlobalExecutionPortalHost />
       <div
         data-testid="quantbosphorus-author-badge"
         style={{

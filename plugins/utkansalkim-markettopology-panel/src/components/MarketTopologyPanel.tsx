@@ -5,16 +5,14 @@ import {
   AuthorBadge,
   computeHRPWeights,
   CorrelationTopologyResult,
-  ExecutionCockpitState,
   FeedConnectionStatus,
   getCurrentShockState,
-  getExecutionCockpitState,
+  isGlobalExecutionActive,
   publishQuantShock,
   QuantMarketSimulator,
   StressShockState,
-  subscribeExecutionMode,
+  subscribeGlobalExecution,
   subscribeQuantShock,
-  toggleExecutionMode,
 } from '@quantbosphorus/quant-core';
 import { DEFAULT_TOPOLOGY_OPTIONS, MarketTopologyOptions, TopologyViewMode } from '../types';
 import { ThreeMstNetwork } from './ThreeMstNetwork';
@@ -37,14 +35,14 @@ export const MarketTopologyPanel: React.FC<Props> = ({ data, width, height, opti
   const [viewMode, setViewMode] = useState<TopologyViewMode>(opts.viewMode);
   const [useDenoised, setUseDenoised] = useState<boolean>(opts.useDenoisedMatrix);
   const [shock, setShock] = useState<StressShockState>(getCurrentShockState);
-  const [execState, setExecState] = useState<ExecutionCockpitState>(getExecutionCockpitState);
+  const [globalPaused, setGlobalPaused] = useState<boolean>(isGlobalExecutionActive);
   const [hoverCell, setHoverCell] = useState<string>('');
   const fallbackSimRef = useRef<QuantMarketSimulator | null>(null);
 
   useEffect(() => setViewMode(opts.viewMode), [opts.viewMode]);
   useEffect(() => setUseDenoised(opts.useDenoisedMatrix), [opts.useDenoisedMatrix]);
   useEffect(() => subscribeQuantShock((next) => setShock(next), eventBus), [eventBus]);
-  useEffect(() => subscribeExecutionMode((next) => setExecState(next), eventBus), [eventBus]);
+  useEffect(() => subscribeGlobalExecution((next) => setGlobalPaused(next.active), eventBus), [eventBus]);
 
   const topology = useMemo<CorrelationTopologyResult>(() => {
     const custom = data.series?.[0]?.meta?.custom as
@@ -252,23 +250,6 @@ export const MarketTopologyPanel: React.FC<Props> = ({ data, width, height, opti
         </div>
 
         <div style={{ display: 'flex', gap: 4 }}>
-          <button
-            type="button"
-            onClick={() => toggleExecutionMode(undefined, eventBus)}
-            style={{
-              background: execState.executionMode ? 'rgba(239, 68, 68, 0.25)' : 'rgba(16, 185, 129, 0.14)',
-              border: execState.executionMode ? '1px solid #ef4444' : '1px solid #10b981',
-              color: execState.executionMode ? '#fca5a5' : '#6ee7b7',
-              borderRadius: 4,
-              padding: '2px 6px',
-              fontSize: 10,
-              fontWeight: 700,
-              cursor: 'pointer',
-              fontFamily: 'ui-monospace, monospace',
-            }}
-          >
-            {execState.executionMode ? '⚡ 0-GPU' : '⚡ EXEC'}
-          </button>
           <button type="button" style={btnStyle(viewMode === 'SPLIT_VIEW')} onClick={() => setViewMode('SPLIT_VIEW')}>
             Split
           </button>
@@ -284,54 +265,17 @@ export const MarketTopologyPanel: React.FC<Props> = ({ data, width, height, opti
       {/* Main Split / Single Body */}
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         {leftW > 0 && (
-          <div style={{ position: 'relative', width: leftW, height: bodyH }}>
-            <ThreeMstNetwork
-              width={leftW}
-              height={bodyH}
-              nodes={topology.nodes}
-              edges={topology.edges}
-              selectedAsset={shock.selectedAsset}
-              autoRotate={opts.autoRotateNetwork}
-              isCrisis={topology.regime === 'TAIL_CONTAGION'}
-              paused={execState.executionMode}
-              onSelectAsset={handleSelectAsset}
-            />
-            {execState.executionMode && (
-              <div
-                style={{
-                  width: leftW,
-                  height: bodyH,
-                  background: '#050911',
-                  padding: 8,
-                  boxSizing: 'border-box',
-                  overflowY: 'auto',
-                  fontSize: 10,
-                }}
-              >
-                <div style={{ color: '#f87171', fontWeight: 700, marginBottom: 6 }}>
-                  3D MST PAUSED (COMBAT MODE) • HRP RISK WEIGHTS
-                </div>
-                {topology.nodes.map((nd) => (
-                  <div
-                    key={nd.id}
-                    onClick={() => handleSelectAsset(nd.id)}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      padding: '2px 4px',
-                      borderBottom: '1px solid #0f172a',
-                      cursor: 'pointer',
-                      color: nd.id === shock.selectedAsset ? '#fbbf24' : '#cbd5e1',
-                    }}
-                  >
-                    <span>{nd.id}</span>
-                    <span>σ {(nd.volatility * 100).toFixed(1)}%</span>
-                    <span style={{ color: '#38bdf8' }}>HRP {(nd.hrpWeight * 100).toFixed(1)}%</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
+          <ThreeMstNetwork
+            width={leftW}
+            height={bodyH}
+            nodes={topology.nodes}
+            edges={topology.edges}
+            selectedAsset={shock.selectedAsset}
+            autoRotate={opts.autoRotateNetwork}
+            isCrisis={topology.regime === 'TAIL_CONTAGION'}
+            paused={globalPaused}
+            onSelectAsset={handleSelectAsset}
+          />
         )}
         {rightW > 0 && renderHeatmap()}
       </div>

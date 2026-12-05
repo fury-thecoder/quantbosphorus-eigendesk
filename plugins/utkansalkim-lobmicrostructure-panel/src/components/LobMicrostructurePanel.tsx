@@ -6,18 +6,16 @@ import {
   BinaryProtocolMetrics,
   ComputePoolTelemetry,
   ExchangeSyncSnapshot,
-  ExecutionCockpitState,
   FeedConnectionStatus,
   getCurrentShockState,
-  getExecutionCockpitState,
+  isGlobalExecutionActive,
   MicrostructureAiResult,
   OnlineIsolationForest,
   OrderBookSnapshot,
   QuantMarketSimulator,
   StressShockState,
-  subscribeExecutionMode,
+  subscribeGlobalExecution,
   subscribeQuantShock,
-  toggleExecutionMode,
 } from '@quantbosphorus/quant-core';
 import { DEFAULT_LOB_OPTIONS, LobPanelOptions } from '../types';
 import { WebglDepthLadder } from './WebglDepthLadder';
@@ -30,7 +28,7 @@ export const LobMicrostructurePanel: React.FC<Props> = ({ data, width, height, o
   const fallbackForestRef = useRef<OnlineIsolationForest | null>(null);
   const prevLobRef = useRef<OrderBookSnapshot | null>(null);
   const [shock, setShock] = useState<StressShockState>(getCurrentShockState);
-  const [execState, setExecState] = useState<ExecutionCockpitState>(getExecutionCockpitState);
+  const [globalPaused, setGlobalPaused] = useState<boolean>(isGlobalExecutionActive);
   const [hoverInfo, setHoverInfo] = useState<string>('');
 
   useEffect(() => {
@@ -38,7 +36,7 @@ export const LobMicrostructurePanel: React.FC<Props> = ({ data, width, height, o
   }, [eventBus]);
 
   useEffect(() => {
-    return subscribeExecutionMode((next) => setExecState(next), eventBus);
+    return subscribeGlobalExecution((next) => setGlobalPaused(next.active), eventBus);
   }, [eventBus]);
 
   const { orderBook, ai, feedStatus, binaryMetrics, syncSnapshot, computeTelemetry } = useMemo(() => {
@@ -203,25 +201,9 @@ export const LobMicrostructurePanel: React.FC<Props> = ({ data, width, height, o
             {computeTelemetry?.transportMode === 'SHARED_ARRAY_BUFFER_ATOMICS' ? 'SAB/Atomics' : 'Worker'}
           </strong>
         </span>
-        <button
-          type="button"
-          onClick={() => toggleExecutionMode(undefined, eventBus)}
-          style={{
-            background: execState.executionMode ? 'rgba(239, 68, 68, 0.25)' : 'rgba(16, 185, 129, 0.14)',
-            border: execState.executionMode ? '1px solid #ef4444' : '1px solid #10b981',
-            color: execState.executionMode ? '#fca5a5' : '#6ee7b7',
-            borderRadius: 3,
-            padding: '0px 5px',
-            fontSize: 9,
-            fontWeight: 700,
-            cursor: 'pointer',
-          }}
-        >
-          {execState.executionMode ? '⚡ COMBAT' : '⚡ EXEC'}
-        </button>
       </div>
 
-      {/* Center Zero-Allocation WebGL Depth Ladder (paused & hidden in Combat Mode without unmounting) */}
+      {/* Center Zero-Allocation WebGL Depth Ladder + Whale Tape (paused by Global Switch when active) */}
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         <div style={{ position: 'relative', width: canvasW, height: canvasH }}>
           <WebglDepthLadder
@@ -231,58 +213,10 @@ export const LobMicrostructurePanel: React.FC<Props> = ({ data, width, height, o
             ai={ai}
             maxLevels={opts.maxLevels}
             showMicroPrice={opts.showMicroPrice}
-            paused={execState.executionMode}
+            paused={globalPaused}
             onHoverInfo={setHoverInfo}
           />
-          {execState.executionMode && (
-            <div
-              style={{
-                width: canvasW,
-                height: canvasH,
-                background: '#050911',
-                padding: '6px 8px',
-                display: 'flex',
-                flexDirection: 'column',
-                justifyContent: 'space-between',
-                fontSize: 10,
-                boxSizing: 'border-box',
-                overflowY: 'auto',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', color: '#f87171', fontWeight: 700, fontSize: 10 }}>
-                <span>COMBAT TOP-5 L2 SCHEMATIC (WEBGL PAUSED)</span>
-                <span style={{ color: '#38bdf8' }}>
-                  Mid {ai.midPrice.toFixed(2)} • μPx {ai.microPrice.toFixed(2)} ({ai.spreadBps.toFixed(2)}bp)
-                </span>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, flex: 1, marginTop: 4 }}>
-                <div style={{ background: '#081218', border: '1px solid rgba(16,185,129,0.25)', borderRadius: 4, padding: 5 }}>
-                  <div style={{ color: '#34d399', fontSize: 9, fontWeight: 700, marginBottom: 3 }}>TOP BIDS (QTY)</div>
-                  {orderBook.bids.slice(0, 5).map((b, i) => (
-                    <div key={i} style={{ display: 'flex', justifyContent: 'space-between', color: '#a7f3d0', padding: '1px 0' }}>
-                      <span>{b.price.toFixed(2)}</span>
-                      <span>{b.size.toFixed(3)}</span>
-                    </div>
-                  ))}
-                </div>
-                <div style={{ background: '#160b10', border: '1px solid rgba(239,68,68,0.25)', borderRadius: 4, padding: 5 }}>
-                  <div style={{ color: '#f87171', fontSize: 9, fontWeight: 700, marginBottom: 3 }}>TOP ASKS (QTY)</div>
-                  {orderBook.asks.slice(0, 5).map((a, i) => (
-                    <div key={i} style={{ display: 'flex', justifyContent: 'space-between', color: '#fecaca', padding: '1px 0' }}>
-                      <span>{a.price.toFixed(2)}</span>
-                      <span>{a.size.toFixed(3)}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9, color: '#94a3b8', marginTop: 4 }}>
-                <span>VPIN Auto-Cut: &gt;{(execState.vpinCutThreshold * 100).toFixed(0)}%</span>
-                <span>Size Scale: {(execState.orderSizeScale * 100).toFixed(0)}%</span>
-                <span>Iso Score: {ai.isolationAnomalyScore.toFixed(2)}</span>
-              </div>
-            </div>
-          )}
-          {!execState.executionMode && hoverInfo && (
+          {hoverInfo && (
             <div
               style={{
                 position: 'absolute',

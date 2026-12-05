@@ -6,6 +6,7 @@ import {
   DEFAULT_SHOCK_STATE,
   EIGENDESK_SAB_BYTES,
   EigenDeskTelemetryWorkerBridge,
+  getIsoForestWasmBytecode,
   getSharedSviWasmSolver,
   getSviLinearMemoryWasmBytecode,
   QuantMarketSimulator,
@@ -17,6 +18,7 @@ import {
   SAB_REGION_SVI_OFFSET,
   SAB_REGION_TELEM_OFFSET,
   STATUS_BIT,
+  WasmFlatIsolationForest,
   writeLobAndTelemetryToSharedMemory,
   writeSviSurfaceToSharedMemory,
 } from '../index';
@@ -171,6 +173,17 @@ describe('Module 1 (SharedArrayBuffer Zero-Copy Memory Map & Worker) & Module 2 
     expect(sabSvi.cols).toBe(surf.moneynessGrid.length);
 
     bridge.terminate();
+  });
+
+  test('Linear-memory WebAssembly flat Isolation Forest validates and separates spoofed LOB anomalies', () => {
+    expect(WebAssembly.validate(getIsoForestWasmBytecode())).toBe(true);
+    const forest = new WasmFlatIsolationForest(96, 24, 32, 2024502090);
+    expect(forest.isWasmActive).toBe(true);
+
+    const normal = forest.scoreAndUpdate([0.08, 0.04, 1.1, 0.05]);
+    const spoofed = forest.scoreAndUpdate([5.4, 3.1, 8.8, 4.9]);
+    expect(spoofed.score).toBeGreaterThan(normal.score + 0.12);
+    expect(spoofed.score).toBeGreaterThan(0.6);
   });
 });
 
