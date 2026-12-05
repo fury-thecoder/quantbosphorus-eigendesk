@@ -1,0 +1,21 @@
+[package]
+name = "eigendesk-svi-wasm"
+version = "1.0.0"
+edition = "2021"
+authors = ["Utkan Salkım <2024502090@bogazici.edu.tr>"]
+description = "High-frequency Gatheral Raw SVI Volatility Surface Levenberg-Marquardt & Nelder-Mead WebAssembly Optimizer for EigenDesk / QuantBosphorus"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+

@@ -1,0 +1,28 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "datasource",
+  "name": "QuantBosphorus Streaming Engine",
+  "id": "utkansalkim-quantbosphorus-datasource",
+  "metrics": true,
+  "streaming": true,
+  "annotations": false,
+  "backend": false,
+  "info": {
+    "description": "Hybrid Live WebSocket (Binance L2 LOB + Deribit Options IV) & Deterministic Quantitative Finance Simulator Data Source — MIS 233 Final Project",
+    "author": {
+      "name": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233"
+    },
+    "keywords": ["quant", "finance", "websocket", "options", "volatility", "orderbook", "ai", "bosphorus"],
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-01"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=10.0.0",
+    "plugins": []
+  }
+}
+

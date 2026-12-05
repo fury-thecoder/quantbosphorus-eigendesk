@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "panel",
+  "name": "QuantBosphorus LOB & Toxic Flow AI",
+  "id": "utkansalkim-lobmicrostructure-panel",
+  "info": {
+    "description": "Real-Time Limit Order Book Depth Chart, Stoikov Micro-Price, Cont-Kukanov-Stoikov OFI, VPIN Toxicity & Online Isolation Forest Spoofing Detector — MIS 233 Final Project",
+    "author": {
+      "name": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233"
+    },
+    "keywords": ["orderbook", "lob", "microstructure", "vpin", "ofi", "spoofing", "ai", "websocket"],
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-01"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=10.0.0",
+    "plugins": []
+  }
+}
+

@@ -1,0 +1,11 @@
+{
+  "name": "utkansalkim-markettopology-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "QuantBosphorus 3D Correlation Topology & RMT — Mantegna Minimum Spanning Tree, Marchenko-Pastur Denoising & Absorption Ratio Regime Panel Plugin",
+  "author": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233",
+  "scripts": {
+    "build": "webpack --config webpack.config.cjs"
+  }
+}
+

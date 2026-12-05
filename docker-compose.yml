@@ -1,0 +1,36 @@
+services:
+  quant-binary-relay:
+    image: node:20-alpine
+    container_name: quantbosphorus-binary-relay
+    working_dir: /app
+    command: node scripts/quant-binary-relay.mjs
+    ports:
+      - "3099:3099"
+    volumes:
+      - ./:/app
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana-oss:11.3.0
+    container_name: quantbosphorus-grafana
+    depends_on:
+      - quant-binary-relay
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_DEFAULT_APP_MODE=development
+      - GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=utkansalkim-quantbosphorus-datasource,utkansalkim-eigendesk3d-panel,utkansalkim-lobmicrostructure-panel,utkansalkim-markettopology-panel,utkansalkim-quantlabai-panel,utkansalkim-derivativesflow-panel
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_AUTH_DISABLE_LOGIN_FORM=true
+      - GF_USERS_DEFAULT_THEME=dark
+      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/quantbosphorus-eigendesk.json
+    volumes:
+      - ./plugins/utkansalkim-quantbosphorus-datasource/dist:/var/lib/grafana/plugins/utkansalkim-quantbosphorus-datasource
+      - ./plugins/utkansalkim-eigendesk3d-panel/dist:/var/lib/grafana/plugins/utkansalkim-eigendesk3d-panel
+      - ./plugins/utkansalkim-lobmicrostructure-panel/dist:/var/lib/grafana/plugins/utkansalkim-lobmicrostructure-panel
+      - ./plugins/utkansalkim-markettopology-panel/dist:/var/lib/grafana/plugins/utkansalkim-markettopology-panel
+      - ./plugins/utkansalkim-quantlabai-panel/dist:/var/lib/grafana/plugins/utkansalkim-quantlabai-panel
+      - ./plugins/utkansalkim-derivativesflow-panel/dist:/var/lib/grafana/plugins/utkansalkim-derivativesflow-panel
+      - ./provisioning:/etc/grafana/provisioning
+    restart: unless-stopped

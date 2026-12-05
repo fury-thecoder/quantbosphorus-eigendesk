@@ -1,0 +1,21 @@
+apiVersion: 1
+
+datasources:
+  - name: QuantBosphorus Streaming Engine
+    uid: quantbosphorus-ds
+    type: utkansalkim-quantbosphorus-datasource
+    access: proxy
+    isDefault: true
+    editable: true
+    jsonData:
+      defaultFeedMode: AUTO_HYBRID
+      defaultUniverse: CRYPTO_MAJORS
+      llmProvider: NONE
+
+  - name: Grafana Macro Benchmark (TestData)
+    uid: testdata-benchmark-ds
+    type: grafana-testdata-datasource
+    access: proxy
+    isDefault: false
+    editable: true
+

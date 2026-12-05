@@ -1,0 +1,11 @@
+{
+  "name": "utkansalkim-derivativesflow-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "QuantBosphorus Derivatives Flow, GEX & Lead-Lag AI — Real-Time Hawkes Intensity Cascade Classifier, Liquidation & Funding Stop-Hunt Heatmap, Deribit Gamma Exposure (GEX) & Cross-Exchange Hayashi-Yoshida Lead-Lag Matrix",
+  "author": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233",
+  "scripts": {
+    "build": "webpack --config webpack.config.cjs"
+  }
+}
+

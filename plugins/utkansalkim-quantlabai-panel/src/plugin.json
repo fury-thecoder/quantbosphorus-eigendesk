@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "panel",
+  "name": "QuantBosphorus Monte Carlo, Backtester & AI Risk Desk",
+  "id": "utkansalkim-quantlabai-panel",
+  "info": {
+    "description": "Inline WebWorker Heston/Merton/GBM Monte Carlo VaR/CVaR Engine, Walk-Forward Strategy Backtester with Lopez de Prado HRP, Cross-Panel EventBus Shock Bar & Hybrid AI Quant Risk Officer — MIS 233 Final Project",
+    "author": {
+      "name": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233"
+    },
+    "keywords": ["montecarlo", "backtest", "hrp", "var", "cvar", "ai", "llm", "stress-test", "quant"],
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-01"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=10.0.0",
+    "plugins": []
+  }
+}
+

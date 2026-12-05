@@ -1,0 +1,54 @@
+{
+  "name": "quantbosphorus-eigendesk",
+  "version": "1.0.0",
+  "private": true,
+  "description": "QuantBosphorus / EigenDesk — Institutional Market Topology, 3D Volatility Surface & Quantitative AI Workbench for Grafana (MIS 233 Final Project by Utkan Salkım, 2024502090)",
+  "author": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "plugins/*"
+  ],
+  "scripts": {
+    "build": "node scripts/build-all.mjs",
+    "typecheck": "node scripts/typecheck-all.mjs",
+    "test": "jest --runInBand",
+    "package:moodle": "node scripts/package-submission.mjs",
+    "setup:local": "node scripts/start-grafana-windows.mjs --setup-only",
+    "start:local": "node scripts/start-grafana-windows.mjs",
+    "start:isolated": "node scripts/coop-coep-proxy.mjs"
+  },
+  "dependencies": {
+    "@emotion/css": "^11.13.0",
+    "@emotion/react": "^11.13.3",
+    "@grafana/data": "^11.2.0",
+    "@grafana/runtime": "^11.2.0",
+    "@grafana/ui": "^11.2.0",
+    "@msgpack/msgpack": "^2.8.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "rxjs": "^7.8.1",
+    "three": "^0.169.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.0.1",
+    "@types/jest": "^29.5.14",
+    "@types/node": "^20.17.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@types/three": "^0.169.0",
+    "@types/ws": "^8.5.13",
+    "copy-webpack-plugin": "^12.0.2",
+    "css-loader": "^7.1.2",
+    "jest": "^29.7.0",
+    "jest-environment-jsdom": "^29.7.0",
+    "style-loader": "^4.0.0",
+    "ts-jest": "^29.2.5",
+    "ts-loader": "^9.5.1",
+    "typescript": "^5.6.3",
+    "webpack": "^5.96.1",
+    "webpack-cli": "^5.1.4"
+  }
+}

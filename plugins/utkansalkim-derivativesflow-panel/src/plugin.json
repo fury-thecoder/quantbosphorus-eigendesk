@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "panel",
+  "name": "QuantBosphorus Derivatives Flow, GEX & Lead-Lag AI",
+  "id": "utkansalkim-derivativesflow-panel",
+  "info": {
+    "description": "Real-Time Hawkes Process Intensity & Cascade Classifier, Binance Futures Liquidation & Funding Stop-Hunt Heatmap, Deribit Gamma Exposure (GEX) Zero-Gamma Profile & Cross-Exchange Hayashi-Yoshida Lead-Lag Matrix — MIS 233 Final Project",
+    "author": {
+      "name": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233"
+    },
+    "keywords": ["hawkes", "liquidation", "heatmap", "gex", "gamma", "deribit", "lead-lag", "hayashi-yoshida", "quant"],
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-02"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=10.0.0",
+    "plugins": []
+  }
+}
+

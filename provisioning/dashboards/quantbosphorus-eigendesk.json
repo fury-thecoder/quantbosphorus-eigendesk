@@ -1,0 +1,187 @@
+{
+  "uid": "quantbosphorus-eigendesk-v1",
+  "title": "QuantBosphorus / EigenDesk — Institutional Market Topology & AI Workbench (Utkan Salkım • 2024502090)",
+  "description": "MIS 233.01 Final Project by Utkan Salkım (2024502090), Boğaziçi University. Live WebSocket + Deterministic Quantitative Finance Workbench featuring 3D Volatility/Yield/Greeks Surfaces, LOB Toxic Flow AI, 3D Mantegna MST & RMT Topology, and WebWorker Monte Carlo / HRP Backtesting.",
+  "tags": ["quantbosphorus", "eigendesk", "mis233", "bogazici", "utkan-salkim", "3d", "ai", "websocket"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 3,
+  "refresh": "",
+  "editable": true,
+  "style": "dark",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "utkansalkim-eigendesk3d-panel",
+      "title": "EigenDesk 3D Market Surfaces — Implied Vol (+ SVI Arbitrage AI) / Yield Curve / Greeks / LOB Canyon",
+      "gridPos": { "h": 13, "w": 14, "x": 0, "y": 0 },
+      "datasource": {
+        "type": "utkansalkim-quantbosphorus-datasource",
+        "uid": "quantbosphorus-ds"
+      },
+      "options": {
+        "surfaceMode": "IMPLIED_VOL_SURFACE",
+        "colorPalette": "EIGEN_CYAN",
+        "showWireframe": true,
+        "showSviOverlay": true,
+        "showSliceDrawer": true,
+        "autoRotate": false,
+        "greeksMetric": "PNL"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "streamType": "SURFACE_IV",
+          "symbol": "BTCUSDT",
+          "universe": "CRYPTO_MAJORS",
+          "feedMode": "AUTO_HYBRID",
+          "regimePreset": "CALM_EQUILIBRIUM",
+          "depthLevels": 20,
+          "tickIntervalMs": 600,
+          "rollingWindow": 90
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "utkansalkim-lobmicrostructure-panel",
+      "title": "Real-Time Limit Order Book (LOB), OFI, VPIN & Isolation Forest Spoofing Radar",
+      "gridPos": { "h": 13, "w": 10, "x": 14, "y": 0 },
+      "datasource": {
+        "type": "utkansalkim-quantbosphorus-datasource",
+        "uid": "quantbosphorus-ds"
+      },
+      "options": {
+        "showMicroPrice": true,
+        "showTradeTape": true,
+        "spoofAlertThreshold": 0.64,
+        "maxLevels": 20
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "streamType": "ORDERBOOK_L2",
+          "symbol": "BTCUSDT",
+          "universe": "CRYPTO_MAJORS",
+          "feedMode": "AUTO_HYBRID",
+          "regimePreset": "CALM_EQUILIBRIUM",
+          "depthLevels": 20,
+          "tickIntervalMs": 450,
+          "rollingWindow": 90
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "utkansalkim-derivativesflow-panel",
+      "title": "Derivatives Flow & Price Discovery AI — Hawkes λ(t) Cascade Classifier, Liquidation/Funding Stop-Hunt Heatmap, Deribit GEX & Hayashi-Yoshida Lead-Lag",
+      "gridPos": { "h": 13, "w": 24, "x": 0, "y": 13 },
+      "datasource": {
+        "type": "utkansalkim-quantbosphorus-datasource",
+        "uid": "quantbosphorus-ds"
+      },
+      "options": {
+        "defaultView": "SPLIT_QUAD",
+        "gexModel": "TRADE_DIRECTION_INFERENCE",
+        "showStopHuntMarkers": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "streamType": "DERIVATIVES_FLOW",
+          "symbol": "BTCUSDT",
+          "universe": "CRYPTO_MAJORS",
+          "feedMode": "AUTO_HYBRID",
+          "regimePreset": "CALM_EQUILIBRIUM",
+          "depthLevels": 20,
+          "tickIntervalMs": 500,
+          "rollingWindow": 90
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "utkansalkim-markettopology-panel",
+      "title": "3D Econophysics Mantegna MST & Marchenko-Pastur RMT Correlation Topology",
+      "gridPos": { "h": 12, "w": 11, "x": 0, "y": 26 },
+      "datasource": {
+        "type": "utkansalkim-quantbosphorus-datasource",
+        "uid": "quantbosphorus-ds"
+      },
+      "options": {
+        "viewMode": "SPLIT_VIEW",
+        "useDenoisedMatrix": true,
+        "autoRotateNetwork": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "streamType": "MULTI_ASSET_TOPOLOGY",
+          "symbol": "BTCUSDT",
+          "universe": "CRYPTO_MAJORS",
+          "feedMode": "AUTO_HYBRID",
+          "regimePreset": "CALM_EQUILIBRIUM",
+          "depthLevels": 20,
+          "tickIntervalMs": 800,
+          "rollingWindow": 90
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "utkansalkim-quantlabai-panel",
+      "title": "Monte Carlo VaR/CVaR, Walk-Forward HRP Backtester, Cross-Panel Shock Bar & AI Risk Officer",
+      "gridPos": { "h": 12, "w": 13, "x": 11, "y": 26 },
+      "datasource": {
+        "type": "utkansalkim-quantbosphorus-datasource",
+        "uid": "quantbosphorus-ds"
+      },
+      "options": {
+        "defaultTab": "MONTE_CARLO",
+        "defaultModel": "HESTON",
+        "numPaths": 1500,
+        "horizonDays": 30,
+        "llmProvider": "NONE",
+        "llmApiKey": "",
+        "llmEndpointUrl": "http://localhost:11434/v1/chat/completions",
+        "llmModelName": "gemini-2.5-flash"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "streamType": "MONTECARLO_BACKTEST",
+          "symbol": "BTCUSDT",
+          "universe": "CRYPTO_MAJORS",
+          "feedMode": "AUTO_HYBRID",
+          "regimePreset": "CALM_EQUILIBRIUM",
+          "depthLevels": 20,
+          "tickIntervalMs": 900,
+          "rollingWindow": 90
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Macro Benchmark Feed — Existing Grafana TestData Datasource (Developed by Utkan Salkım • 2024502090)",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 38 },
+      "datasource": {
+        "type": "grafana-testdata-datasource",
+        "uid": "testdata-benchmark-ds"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "scenarioId": "random_walk",
+          "seriesCount": 2,
+          "spread": 1.2,
+          "startValue": 100
+        }
+      ]
+    }
+  ]
+}

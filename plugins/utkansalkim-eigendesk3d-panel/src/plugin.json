@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/grafana/grafana/main/docs/sources/developers/plugins/plugin.schema.json",
+  "type": "panel",
+  "name": "EigenDesk 3D Market Surfaces",
+  "id": "utkansalkim-eigendesk3d-panel",
+  "info": {
+    "description": "Interactive Three.js WebGL 3D Implied Volatility Surface (+ SVI Arbitrage AI), 3D Yield Curve Evolution, 3D Greeks Risk Landscape & 3D LOB Liquidity Canyon — MIS 233 Final Project",
+    "author": {
+      "name": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233"
+    },
+    "keywords": ["3d", "webgl", "threejs", "volatility", "yield-curve", "greeks", "svi", "quant"],
+    "logos": {
+      "small": "img/logo.svg",
+      "large": "img/logo.svg"
+    },
+    "version": "1.0.0",
+    "updated": "2026-12-01"
+  },
+  "dependencies": {
+    "grafanaDependency": ">=10.0.0",
+    "plugins": []
+  }
+}
+

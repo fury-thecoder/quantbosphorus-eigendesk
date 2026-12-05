@@ -1,0 +1,11 @@
+{
+  "name": "utkansalkim-quantlabai-panel",
+  "version": "1.0.0",
+  "private": true,
+  "description": "QuantBosphorus Monte Carlo, Backtester & AI Risk Desk — WebWorker Stochastic Simulation, HRP Strategy Backtesting, EventBus Stress Bar & AI Risk Officer Panel Plugin",
+  "author": "Utkan Salkım (2024502090) - Boğaziçi University MIS 233",
+  "scripts": {
+    "build": "webpack --config webpack.config.cjs"
+  }
+}
+
