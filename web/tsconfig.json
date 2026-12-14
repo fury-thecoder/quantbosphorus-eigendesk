@@ -11,7 +11,20 @@
   "include": [
     "src/**/*.ts",
     "src/**/*.tsx",
-    "../plugins/utkansalkim-eigendesk3d-panel/src/components/ThreeSurfaceViewport.tsx",
-    "../plugins/utkansalkim-eigendesk3d-panel/src/types.ts"
+    "../plugins/utkansalkim-eigendesk3d-panel/src/types.ts",
+    "../plugins/utkansalkim-eigendesk3d-panel/src/components/**/*.ts",
+    "../plugins/utkansalkim-eigendesk3d-panel/src/components/**/*.tsx",
+    "../plugins/utkansalkim-lobmicrostructure-panel/src/types.ts",
+    "../plugins/utkansalkim-lobmicrostructure-panel/src/components/**/*.ts",
+    "../plugins/utkansalkim-lobmicrostructure-panel/src/components/**/*.tsx",
+    "../plugins/utkansalkim-markettopology-panel/src/types.ts",
+    "../plugins/utkansalkim-markettopology-panel/src/components/**/*.ts",
+    "../plugins/utkansalkim-markettopology-panel/src/components/**/*.tsx",
+    "../plugins/utkansalkim-quantlabai-panel/src/types.ts",
+    "../plugins/utkansalkim-quantlabai-panel/src/components/**/*.ts",
+    "../plugins/utkansalkim-quantlabai-panel/src/components/**/*.tsx",
+    "../plugins/utkansalkim-derivativesflow-panel/src/types.ts",
+    "../plugins/utkansalkim-derivativesflow-panel/src/components/**/*.ts",
+    "../plugins/utkansalkim-derivativesflow-panel/src/components/**/*.tsx"
   ]
 }

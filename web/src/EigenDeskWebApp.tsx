@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  allocateEigenDeskSharedMemory,
   analyzeMarketTopology,
   analyzeOrderBookSnapshot,
+  BacktestComparisonResult,
+  BinaryProtocolStatsTracker,
+  computeGreeksRiskLandscape,
   computeHRPWeights,
   CorrelationTopologyResult,
   decodeBinanceSbeFrame,
@@ -10,17 +12,22 @@ import {
   DEFAULT_SHOCK_STATE,
   DerivativesFlowSnapshot,
   DerivativesFlowSuite,
+  encodeBinanceSbeDepthFrame,
   evaluateMarketStateForEmailAction,
+  ExchangeFeedSynchronizer,
+  FeedConnectionStatus,
   formatUsdCompact,
+  getCurrentShockState,
   getEmailNotificationHistory,
   getGmailAlertConfig,
   getWhaleAlertConfig,
   getWhaleAlertHistory,
-  getZeroCopyEssviSurfaceViews,
   GlobalExecutionPortalHost,
+  GreeksLandscapeData,
   ingestCandidateWhaleTrade,
   isBinanceSbeBuffer,
   isGlobalExecutionActive,
+  LobCanyonData,
   MarketEmailNotificationRecord,
   MarketUniverse,
   MicrostructureAiResult,
@@ -30,11 +37,14 @@ import {
   QuantMarketSimulator,
   RegimePreset,
   runMonteCarloSimulation,
+  runWalkForwardBacktest,
   sendTestGmailNotification,
   setSessionSmtpAppPassword,
+  StressShockState,
   STUDENT_ATTRIBUTION,
   subscribeGlobalExecution,
   subscribeGmailAlerts,
+  subscribeQuantShock,
   subscribeWhaleAlerts,
   toggleGlobalExecution,
   updateGlobalMarketContext,
@@ -42,27 +52,66 @@ import {
   VolatilitySurfaceData,
   WhaleSvgIcon,
   WhaleTransactionAlert,
-  writeEssviDupireToSharedMemory,
+  YieldCurveSurfaceData,
 } from '@quantbosphorus/quant-core';
-import { ThreeSurfaceViewport } from '../../plugins/utkansalkim-eigendesk3d-panel/src/components/ThreeSurfaceViewport';
-import { VolShaderOverlayMode } from '../../plugins/utkansalkim-eigendesk3d-panel/src/types';
+import { EigenDesk3DPanel } from '../../plugins/utkansalkim-eigendesk3d-panel/src/components/EigenDesk3DPanel';
 import {
-  DarkRmtTopologyMap,
+  ColorPalette,
+  DEFAULT_EIGENDESK3D_OPTIONS,
+  EigenDesk3DOptions,
+  SurfaceMode,
+} from '../../plugins/utkansalkim-eigendesk3d-panel/src/types';
+import { LobMicrostructurePanel } from '../../plugins/utkansalkim-lobmicrostructure-panel/src/components/LobMicrostructurePanel';
+import { DEFAULT_LOB_OPTIONS, LobPanelOptions } from '../../plugins/utkansalkim-lobmicrostructure-panel/src/types';
+import { MarketTopologyPanel } from '../../plugins/utkansalkim-markettopology-panel/src/components/MarketTopologyPanel';
+import {
+  DEFAULT_TOPOLOGY_OPTIONS,
+  MarketTopologyOptions,
+  TopologyViewMode,
+} from '../../plugins/utkansalkim-markettopology-panel/src/types';
+import { QuantLabAiPanel } from '../../plugins/utkansalkim-quantlabai-panel/src/components/QuantLabAiPanel';
+import {
+  DEFAULT_QUANTLAB_OPTIONS,
+  QuantLabAiOptions,
+  QuantLabTab,
+} from '../../plugins/utkansalkim-quantlabai-panel/src/types';
+import { DerivativesFlowPanel } from '../../plugins/utkansalkim-derivativesflow-panel/src/components/DerivativesFlowPanel';
+import {
+  DEFAULT_DERIVATIVES_FLOW_OPTIONS,
+  DerivativesFlowPanelOptions,
+  DerivativesPanelView,
+} from '../../plugins/utkansalkim-derivativesflow-panel/src/types';
+import { BrowserEventBus, buildGrafanaPanelProps } from './grafanaDataBrowserShim';
+import { GrafanaPanelFrame } from './GrafanaPanelFrame';
+import {
   DivergingBalanceBars,
   EigenDeskBrandLogo,
-  GroupedHorizontalPositionBars,
   InteractiveAreaLineChart,
 } from './OwariCharts';
 
-type NavTab =
+export type NavMode =
+  | 'LANDING'
   | 'DASHBOARD'
-  | 'SURFACE_3D'
-  | 'PRICING_LOB'
-  | 'ARBITRAGE'
-  | 'DERIVATIVES'
-  | 'TOPOLOGY_RISK'
-  | 'NOTIFICATIONS'
-  | 'LANDING';
+  | 'GRAFANA_COCKPIT'
+  | 'MOD_3D_VOL'
+  | 'MOD_3D_YIELD'
+  | 'MOD_3D_GREEKS'
+  | 'MOD_3D_CANYON'
+  | 'MOD_LOB_VPIN'
+  | 'MOD_3D_MST'
+  | 'MOD_2D_RMT'
+  | 'MOD_TOPO_SPLIT'
+  | 'MOD_MONTE_CARLO'
+  | 'MOD_BACKTEST_HRP'
+  | 'MOD_RISK_OFFICER'
+  | 'MOD_DERIV_QUAD'
+  | 'MOD_LIQ_HEATMAP'
+  | 'MOD_HAWKES'
+  | 'MOD_DERIBIT_GEX'
+  | 'MOD_LEAD_LAG'
+  | 'NOTIFICATIONS';
+
+type ModelCategoryFilter = 'ALL' | 'SURFACES_3D' | 'MICRO_ECONO' | 'STOCHASTIC_AI' | 'DERIVATIVES';
 
 interface PresetOption {
   id: string;
@@ -108,6 +157,63 @@ const PRESETS: PresetOption[] = [
   },
 ];
 
+interface SidebarSection {
+  title: string;
+  items: Array<{ id: NavMode; label: string; icon: string }>;
+}
+
+// Landing Overview is placed FIRST (upper side above Dashboard), followed by separated model modes
+const SIDEBAR_SECTIONS: SidebarSection[] = [
+  {
+    title: 'OVERVIEW & HUB',
+    items: [
+      { id: 'LANDING', label: 'Landing Overview', icon: '✦' },
+      { id: 'DASHBOARD', label: 'Dashboard Summary', icon: '▦' },
+      { id: 'GRAFANA_COCKPIT', label: 'Full Grafana Cockpit', icon: '❖' },
+    ],
+  },
+  {
+    title: '3D SURFACES & VOL',
+    items: [
+      { id: 'MOD_3D_VOL', label: '3D Vol, eSSVI & Dupire', icon: '◈' },
+      { id: 'MOD_3D_YIELD', label: '3D Yield Curve Surface', icon: '⟋' },
+      { id: 'MOD_3D_GREEKS', label: '3D Greeks Landscape', icon: 'Δ' },
+      { id: 'MOD_3D_CANYON', label: '3D LOB Liquidity Canyon', icon: '▥' },
+    ],
+  },
+  {
+    title: 'MICROSTRUCTURE & MST',
+    items: [
+      { id: 'MOD_LOB_VPIN', label: 'L2 Order Book & VPIN AI', icon: '⇄' },
+      { id: 'MOD_3D_MST', label: '3D Econophysics Mantegna MST', icon: '◎' },
+      { id: 'MOD_2D_RMT', label: '2D RMT Correlation Matrix', icon: '⊞' },
+      { id: 'MOD_TOPO_SPLIT', label: 'MST + RMT Split View', icon: '◫' },
+    ],
+  },
+  {
+    title: 'STOCHASTIC & AI LAB',
+    items: [
+      { id: 'MOD_MONTE_CARLO', label: 'Monte Carlo VaR / CVaR', icon: '∿' },
+      { id: 'MOD_BACKTEST_HRP', label: 'Walk-Forward Backtest & HRP', icon: '↗' },
+      { id: 'MOD_RISK_OFFICER', label: 'AI Chief Risk Officer', icon: '⚡' },
+    ],
+  },
+  {
+    title: 'DERIVATIVES & GEX',
+    items: [
+      { id: 'MOD_DERIV_QUAD', label: 'Derivatives Quad Desk', icon: '◰' },
+      { id: 'MOD_LIQ_HEATMAP', label: 'Liquidation Heatmap', icon: '▤' },
+      { id: 'MOD_HAWKES', label: 'Hawkes λ(t) Cascade AI', icon: 'λ' },
+      { id: 'MOD_DERIBIT_GEX', label: 'Deribit GEX & Zero-Gamma', icon: 'Γ' },
+      { id: 'MOD_LEAD_LAG', label: 'Cross-Exchange Lead-Lag', icon: '⇌' },
+    ],
+  },
+  {
+    title: 'ALERTS & MAIL',
+    items: [{ id: 'NOTIFICATIONS', label: 'Gmail & Whale Alerts', icon: '✉' }],
+  },
+];
+
 interface BackendEngineInfo {
   id: string;
   name: string;
@@ -116,12 +222,18 @@ interface BackendEngineInfo {
   status: string;
 }
 
-interface LiveQuantState {
+interface LiveQuantBundle {
   symbol: string;
+  universe: MarketUniverse;
+  feedStatus: FeedConnectionStatus;
   orderBook: OrderBookSnapshot;
   ai: MicrostructureAiResult;
   volSurface: VolatilitySurfaceData;
+  yieldCurve: YieldCurveSurfaceData;
+  greeksLandscape: GreeksLandscapeData;
+  lobCanyon: LobCanyonData;
   topology: CorrelationTopologyResult;
+  backtest: BacktestComparisonResult;
   derivatives: DerivativesFlowSnapshot;
   monteCarlo: MonteCarloResult;
   priceSeries: number[];
@@ -129,13 +241,19 @@ interface LiveQuantState {
   timeLabels: string[];
   wsConnected: boolean;
   wsFrames: number;
+  renderSeq: number;
 }
 
 function fmtSigned(v: number, digits = 2, suffix = ''): string {
   return `${v >= 0 ? '+' : ''}${v.toFixed(digits)}${suffix}`;
 }
 
-function createInitialState(symbol: string, universe: MarketUniverse, regime: RegimePreset): LiveQuantState {
+function createInitialBundle(
+  symbol: string,
+  universe: MarketUniverse,
+  regime: RegimePreset,
+  shock: StressShockState
+): LiveQuantBundle {
   const sim = new QuantMarketSimulator(universe, 2024502090);
   const forest = new OnlineIsolationForest();
   const suite = new DerivativesFlowSuite(symbol, 2024502090);
@@ -145,11 +263,11 @@ function createInitialState(symbol: string, universe: MarketUniverse, regime: Re
   const timeLabels: string[] = [];
 
   let prevLob: OrderBookSnapshot | null = null;
-  let lob = sim.generateOrderBook(symbol, 16, regime, DEFAULT_SHOCK_STATE);
+  let lob = sim.generateOrderBook(symbol, 20, regime, shock);
   let ai = analyzeOrderBookSnapshot(lob, null, forest);
   for (let i = 0; i < 18; i++) {
-    sim.step(regime, DEFAULT_SHOCK_STATE);
-    lob = sim.generateOrderBook(symbol, 16, regime, DEFAULT_SHOCK_STATE);
+    sim.step(regime, shock);
+    lob = sim.generateOrderBook(symbol, 20, regime, shock);
     ai = analyzeOrderBookSnapshot(lob, prevLob, forest);
     prevLob = lob;
     priceSeries.push(lob.midPrice);
@@ -159,19 +277,25 @@ function createInitialState(symbol: string, universe: MarketUniverse, regime: Re
     suite.stepSynthetic({
       nowE: now - (18 - i) * 500,
       regime,
-      shock: DEFAULT_SHOCK_STATE,
+      shock,
       targetSpot: lob.midPrice,
       atmVol: 0.56,
     });
   }
 
-  const volSurface = sim.generateVolatilitySurface(symbol, regime, DEFAULT_SHOCK_STATE);
-  const ma = sim.getMultiAssetState(DEFAULT_SHOCK_STATE);
+  const volSurface = sim.generateVolatilitySurface(symbol, regime, shock);
+  const yieldCurve = sim.generateYieldCurveSurface(regime, shock);
+  const atmVol = Math.max(0.2, volSurface.rawIvMatrix[1]?.[3] || 0.55);
+  const greeksLandscape = computeGreeksRiskLandscape(volSurface.spotPrice, atmVol);
+  const lobCanyon = sim.generateLobCanyon();
+
+  const ma = sim.getMultiAssetState(shock);
   const topology = analyzeMarketTopology({
     ...ma,
     universe,
     timestamp: now,
     feedStatus: 'DETERMINISTIC_QUANT_SIMULATOR',
+    contagionShock: shock.contagionIntensity,
   });
   const hrp = computeHRPWeights(
     topology.denoisedCorrelation,
@@ -180,25 +304,31 @@ function createInitialState(symbol: string, universe: MarketUniverse, regime: Re
   topology.nodes.forEach((n, idx) => {
     n.hrpWeight = hrp[idx] ?? n.hrpWeight;
   });
-
+  const backtest = runWalkForwardBacktest(ma.assets, ma.returnsMatrix, topology, now);
   const derivatives = suite.computeSnapshot(now, ai.isolationAnomalyScore, lob.midPrice, ai.vpin);
   const monteCarlo = runMonteCarloSimulation({
     model: 'HESTON',
     spotPrice: lob.midPrice,
     driftAnnual: 0.06,
-    volatilityAnnual: Math.max(0.25, volSurface.rawIvMatrix[1]?.[3] || 0.55),
+    volatilityAnnual: atmVol,
     horizonDays: 30,
-    steps: 20,
-    numPaths: 300,
+    steps: 24,
+    numPaths: 350,
     seed: 2024502090,
   });
 
   return {
     symbol,
+    universe,
+    feedStatus: 'DETERMINISTIC_QUANT_SIMULATOR',
     orderBook: lob,
     ai,
     volSurface,
+    yieldCurve,
+    greeksLandscape,
+    lobCanyon,
     topology,
+    backtest,
     derivatives,
     monteCarlo,
     priceSeries,
@@ -206,27 +336,25 @@ function createInitialState(symbol: string, universe: MarketUniverse, regime: Re
     timeLabels,
     wsConnected: false,
     wsFrames: 0,
+    renderSeq: 1,
   };
 }
 
 export const EigenDeskWebApp: React.FC = () => {
-  const [activeNav, setActiveNav] = useState<NavTab>('DASHBOARD');
+  const [activeNav, setActiveNav] = useState<NavMode>('DASHBOARD');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [preset, setPreset] = useState<PresetOption>(PRESETS[0]);
   const [showPresetMenu, setShowPresetMenu] = useState(false);
   const [symbol, setSymbol] = useState<string>('BTCUSDT');
-  const [activeChips, setActiveChips] = useState<string[]>([
-    'Pricing Window',
-    'Arbitrage Spreads',
-    '3D & Topology Map',
-    'Flow Balances',
-  ]);
-  const [venueFilters, setVenueFilters] = useState<string[]>(['Binance Spot', 'Futures Perp', 'Deribit Opt']);
-  const [curveTab, setCurveTab] = useState<'SPOT' | 'ESSVI_DUPIRE' | 'HAWKES'>('SPOT');
-  const [darkMapTab, setDarkMapTab] = useState<'SURFACE_3D' | 'TOPOLOGY_MST'>('SURFACE_3D');
-  const [volShaderMode, setVolShaderMode] = useState<VolShaderOverlayMode>('IMPLIED_VOL');
-  const [globalExecPaused, setGlobalExecPaused] = useState<boolean>(isGlobalExecutionActive);
+  const [modelFilter, setModelFilter] = useState<ModelCategoryFilter>('ALL');
   const [catalog, setCatalog] = useState<BackendEngineInfo[]>([]);
+  const [shock, setShock] = useState<StressShockState>(getCurrentShockState);
+
+  // Interactive Grafana Panel Option Controls (exposed in panel headers)
+  const [surfacePalette, setSurfacePalette] = useState<ColorPalette>('EIGEN_CYAN');
+  const [surfaceWireframe, setSurfaceWireframe] = useState<boolean>(true);
+  const [surfaceAutoRotate, setSurfaceAutoRotate] = useState<boolean>(false);
+  const [mcPaths, setMcPaths] = useState<number>(1500);
 
   const [whaleHistory, setWhaleHistory] = useState<WhaleTransactionAlert[]>(() => getWhaleAlertHistory());
   const [gmailHistory, setGmailHistory] = useState<MarketEmailNotificationRecord[]>(() =>
@@ -237,33 +365,32 @@ export const EigenDeskWebApp: React.FC = () => {
   const [notifPassInput, setNotifPassInput] = useState('');
   const [notifStatus, setNotifStatus] = useState('');
 
+  const eventBusRef = useRef<BrowserEventBus>(new BrowserEventBus());
   const simRef = useRef<QuantMarketSimulator | null>(null);
   const forestRef = useRef<OnlineIsolationForest | null>(null);
   const suiteRef = useRef<DerivativesFlowSuite | null>(null);
   const prevLobRef = useRef<OrderBookSnapshot | null>(null);
-  const sabRef = useRef(allocateEigenDeskSharedMemory());
+  const binaryStatsRef = useRef(new BinaryProtocolStatsTracker());
+  const syncRef = useRef(new ExchangeFeedSynchronizer<OrderBookSnapshot, number[][]>(128));
   const stepSeqRef = useRef(0);
   const liveSpotRef = useRef<Record<string, number>>({});
   const liveBookRef = useRef<OrderBookSnapshot | null>(null);
   const wsFramesRef = useRef(0);
   const wsConnectedRef = useRef(false);
+  const shockRef = useRef<StressShockState>(shock);
+  shockRef.current = shock;
 
-  const [state, setState] = useState<LiveQuantState>(() =>
-    createInitialState('BTCUSDT', 'CRYPTO_MAJORS', 'CALM_EQUILIBRIUM')
+  const [state, setState] = useState<LiveQuantBundle>(() =>
+    createInitialBundle('BTCUSDT', 'CRYPTO_MAJORS', 'CALM_EQUILIBRIUM', getCurrentShockState())
   );
 
-  // Sync relayBaseUrl to current origin so Gmail notifications hit the live Render server seamlessly
+  // Sync Gmail relay base URL to active origin (Render HTTPS or localhost)
   useEffect(() => {
-    if (
-      typeof window !== 'undefined' &&
-      window.location?.origin &&
-      window.location.origin.startsWith('http')
-    ) {
+    if (typeof window !== 'undefined' && window.location?.origin?.startsWith('http')) {
       updateGmailAlertConfig({ relayBaseUrl: window.location.origin });
     }
   }, []);
 
-  // Load backend engine catalog from server
   useEffect(() => {
     if (typeof fetch !== 'function') return;
     fetch('/api/backend-catalog')
@@ -275,20 +402,22 @@ export const EigenDeskWebApp: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    const u1 = subscribeGlobalExecution((st) => setGlobalExecPaused(st.active));
+    const u0 = subscribeQuantShock((next) => setShock(next), eventBusRef.current);
+    const u1 = subscribeGlobalExecution(() => {});
     const u2 = subscribeWhaleAlerts((snap) => setWhaleHistory(snap.history));
     const u3 = subscribeGmailAlerts((snap) => {
       setGmailCfg(snap.config);
       setGmailHistory(snap.history);
     });
     return () => {
+      u0();
       u1();
       u2();
       u3();
     };
   }, []);
 
-  // Connect to our Binary SBE + MessagePack WebSocket backend on the same origin (/ws)
+  // Binary SBE + MessagePack WebSocket connection to unified backend (/ws)
   useEffect(() => {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
     if (!window.location?.host) return;
@@ -311,10 +440,11 @@ export const EigenDeskWebApp: React.FC = () => {
         if (isBinanceSbeBuffer(buf)) {
           const dec = decodeBinanceSbeFrame(buf, 0, buf.byteLength);
           if (dec.kind === 'DEPTH_SNAPSHOT' && dec.bids.length > 0 && dec.asks.length > 0) {
+            binaryStatsRef.current.recordSbeFrame(dec.byteLength, Math.round(dec.byteLength * 2.95), dec.decodeMicros);
             const mid = (dec.bids[0].price + dec.asks[0].price) * 0.5;
             const spreadBps = ((dec.asks[0].price - dec.bids[0].price) / Math.max(1e-6, mid)) * 10000;
             liveSpotRef.current[dec.symbol] = mid;
-            liveBookRef.current = {
+            const snap: OrderBookSnapshot = {
               symbol: dec.symbol,
               timestamp: dec.exchangeTimestampE,
               bids: dec.bids,
@@ -324,10 +454,22 @@ export const EigenDeskWebApp: React.FC = () => {
               recentTrades: liveBookRef.current?.recentTrades || [],
               feedStatus: 'LIVE_BINANCE_DERIBIT_WS',
             };
+            liveBookRef.current = snap;
+            syncRef.current.ingestBinanceTick({
+              exchangeTimestampE: dec.exchangeTimestampE,
+              midPrice: mid,
+              bestBid: dec.bids[0].price,
+              bestAsk: dec.asks[0].price,
+              bidDepthTop5: dec.bids.slice(0, 5).reduce((a, b) => a + b.size, 0),
+              askDepthTop5: dec.asks.slice(0, 5).reduce((a, b) => a + b.size, 0),
+              spreadBps,
+              payload: snap,
+            });
           }
           return;
         }
         try {
+          const t0 = performance.now() * 1000;
           const msg = decodeQuantMsgpack<{
             t: 'TR' | 'FT' | 'LQ' | 'MK' | 'FM';
             E: number;
@@ -337,6 +479,7 @@ export const EigenDeskWebApp: React.FC = () => {
             m?: boolean;
             side?: 'LONG_LIQ' | 'SHORT_LIQ';
           }>(buf);
+          binaryStatsRef.current.recordMsgpackFrame(buf.byteLength, Math.round(buf.byteLength * 2.75), Math.max(0.5, performance.now() * 1000 - t0));
           if (msg.t === 'MK' && msg.p && typeof msg.p === 'object') {
             Object.assign(liveSpotRef.current, msg.p);
           } else if ((msg.t === 'TR' || msg.t === 'FT') && typeof msg.p === 'number' && typeof msg.q === 'number') {
@@ -379,7 +522,7 @@ export const EigenDeskWebApp: React.FC = () => {
     };
   }, [symbol]);
 
-  // Continuous low-latency quantitative tick engine (pauses automatically when Global Execution AI is ON)
+  // Real-time streaming engine populating all 5 Grafana panels simultaneously
   useEffect(() => {
     simRef.current = new QuantMarketSimulator(preset.universe, 2024502090);
     forestRef.current = new OnlineIsolationForest();
@@ -394,48 +537,72 @@ export const EigenDeskWebApp: React.FC = () => {
       if (!sim || !forest || !suite) return;
 
       stepSeqRef.current++;
+      const activeShock = shockRef.current;
+      const activeRegime = activeShock.presetRegime !== 'CALM_EQUILIBRIUM' ? activeShock.presetRegime : preset.regime;
+      const feedStatus: FeedConnectionStatus = wsConnectedRef.current
+        ? 'LIVE_BINANCE_DERIBIT_WS'
+        : 'DETERMINISTIC_QUANT_SIMULATOR';
+
       for (const [k, px] of Object.entries(liveSpotRef.current)) {
         sim.applyLivePrice(k, px);
       }
-      sim.step(preset.regime, DEFAULT_SHOCK_STATE);
+      sim.step(activeRegime, activeShock);
       const now = Date.now();
+
       const useLiveLob =
         wsConnectedRef.current &&
         liveBookRef.current &&
         liveBookRef.current.symbol === symbol &&
-        preset.regime === 'CALM_EQUILIBRIUM';
+        activeRegime === 'CALM_EQUILIBRIUM' &&
+        activeShock.spotShockPct === 0;
       const lob = useLiveLob
         ? liveBookRef.current!
-        : sim.generateOrderBook(
-            symbol,
-            16,
-            preset.regime,
-            DEFAULT_SHOCK_STATE,
-            wsConnectedRef.current ? 'LIVE_BINANCE_DERIBIT_WS' : 'DETERMINISTIC_QUANT_SIMULATOR'
-          );
+        : sim.generateOrderBook(symbol, 20, activeRegime, activeShock, feedStatus);
+
+      if (!useLiveLob) {
+        const sbeBuf = encodeBinanceSbeDepthFrame({
+          symbol,
+          exchangeTimestampE: now,
+          bookUpdateId: now,
+          bids: lob.bids,
+          asks: lob.asks,
+        });
+        binaryStatsRef.current.recordSbeFrame(sbeBuf.byteLength, Math.round(sbeBuf.byteLength * 2.9), 2.8);
+        syncRef.current.ingestBinanceTick({
+          exchangeTimestampE: now,
+          midPrice: lob.midPrice,
+          bestBid: lob.bids[0]?.price || lob.midPrice,
+          bestAsk: lob.asks[0]?.price || lob.midPrice,
+          bidDepthTop5: lob.bids.slice(0, 5).reduce((a, b) => a + b.size, 0),
+          askDepthTop5: lob.asks.slice(0, 5).reduce((a, b) => a + b.size, 0),
+          spreadBps: lob.spreadBps,
+          payload: lob,
+        });
+      }
+
       const ai = analyzeOrderBookSnapshot(lob, prevLobRef.current, forest);
       prevLobRef.current = lob;
 
-      const volSurface = sim.generateVolatilitySurface(
-        symbol,
-        preset.regime,
-        DEFAULT_SHOCK_STATE,
-        wsConnectedRef.current ? 'LIVE_BINANCE_DERIBIT_WS' : 'DETERMINISTIC_QUANT_SIMULATOR'
-      );
-      if (volSurface.essvi) {
-        try {
-          writeEssviDupireToSharedMemory(sabRef.current, volSurface.essvi);
-        } catch {
-          // ignore
-        }
-      }
+      const volSurface = sim.generateVolatilitySurface(symbol, activeRegime, activeShock, feedStatus);
+      const yieldCurve = sim.generateYieldCurveSurface(activeRegime, activeShock, feedStatus);
+      const atmVol = Math.max(0.2, volSurface.rawIvMatrix[1]?.[3] || 0.55);
+      const greeksLandscape = computeGreeksRiskLandscape(volSurface.spotPrice, atmVol);
+      const lobCanyon = sim.generateLobCanyon();
 
-      const ma = sim.getMultiAssetState(DEFAULT_SHOCK_STATE);
+      syncRef.current.ingestDeribitTick({
+        exchangeTimestampE: now - 32,
+        underlyingPrice: volSurface.spotPrice * 1.0001,
+        atmMarkIv: atmVol,
+        payload: volSurface.rawIvMatrix,
+      });
+
+      const ma = sim.getMultiAssetState(activeShock);
       const topology = analyzeMarketTopology({
         ...ma,
         universe: preset.universe,
         timestamp: now,
-        feedStatus: wsConnectedRef.current ? 'LIVE_BINANCE_DERIBIT_WS' : 'DETERMINISTIC_QUANT_SIMULATOR',
+        feedStatus,
+        contagionShock: activeShock.contagionIntensity + (activeRegime === 'FLASH_CRASH' ? 0.3 : 0),
       });
       const hrp = computeHRPWeights(
         topology.denoisedCorrelation,
@@ -444,20 +611,20 @@ export const EigenDeskWebApp: React.FC = () => {
       topology.nodes.forEach((n, idx) => {
         n.hrpWeight = hrp[idx] ?? n.hrpWeight;
       });
+      const backtest = runWalkForwardBacktest(ma.assets, ma.returnsMatrix, topology, now);
 
       suite.stepSynthetic({
         nowE: now,
-        regime: preset.regime,
-        shock: DEFAULT_SHOCK_STATE,
+        regime: activeRegime,
+        shock: activeShock,
         targetSpot: lob.midPrice,
-        atmVol: Math.max(0.25, volSurface.rawIvMatrix[1]?.[3] || 0.55),
+        atmVol,
       });
       const derivatives = suite.computeSnapshot(now, ai.isolationAnomalyScore, lob.midPrice, ai.vpin);
 
-      // Periodic simulated whale print when WS isn't emitting whale fills
       if (!wsConnectedRef.current && stepSeqRef.current % 10 === 0) {
         const wSide: 'BUY' | 'SELL' =
-          preset.regime === 'FLASH_CRASH' ? 'SELL' : stepSeqRef.current % 20 === 0 ? 'BUY' : 'SELL';
+          activeRegime === 'FLASH_CRASH' ? 'SELL' : stepSeqRef.current % 20 === 0 ? 'BUY' : 'SELL';
         const wUsd = getWhaleAlertConfig().minNotionalUsd * (1.25 + (stepSeqRef.current % 4) * 0.55);
         ingestCandidateWhaleTrade({
           symbol,
@@ -489,24 +656,30 @@ export const EigenDeskWebApp: React.FC = () => {
         const d = new Date(now);
         const lbl = `${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
         const monteCarlo =
-          stepSeqRef.current % 8 === 0
+          stepSeqRef.current % 6 === 0
             ? runMonteCarloSimulation({
                 model: 'HESTON',
                 spotPrice: lob.midPrice,
                 driftAnnual: 0.06,
-                volatilityAnnual: Math.max(0.25, volSurface.rawIvMatrix[1]?.[3] || 0.55),
+                volatilityAnnual: atmVol,
                 horizonDays: 30,
-                steps: 20,
-                numPaths: 250,
+                steps: 24,
+                numPaths: 350,
                 seed: 2024502090 + stepSeqRef.current,
               })
             : prev.monteCarlo;
         return {
           symbol,
+          universe: preset.universe,
+          feedStatus,
           orderBook: lob,
           ai,
           volSurface,
+          yieldCurve,
+          greeksLandscape,
+          lobCanyon,
           topology,
+          backtest,
           derivatives,
           monteCarlo,
           priceSeries: [...prev.priceSeries.slice(-23), lob.midPrice],
@@ -514,437 +687,313 @@ export const EigenDeskWebApp: React.FC = () => {
           timeLabels: [...prev.timeLabels.slice(-23), lbl],
           wsConnected: wsConnectedRef.current,
           wsFrames: wsFramesRef.current,
+          renderSeq: prev.renderSeq + 1,
         };
       });
-    }, 1100);
+    }, 1000);
 
     return () => clearInterval(timer);
   }, [symbol, preset]);
 
-  const zeroCopyViews = useMemo(() => {
-    if (state.volSurface.essvi) {
-      try {
-        writeEssviDupireToSharedMemory(sabRef.current, state.volSurface.essvi);
-        return getZeroCopyEssviSurfaceViews(sabRef.current);
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
+  // Shared Grafana panel custom payloads
+  const surfaceCustomMeta = useMemo(
+    () => ({
+      streamType: 'SURFACE_IV',
+      volSurface: state.volSurface,
+      yieldCurve: state.yieldCurve,
+      greeksLandscape: state.greeksLandscape,
+      lobCanyon: state.lobCanyon,
+      feedStatus: state.feedStatus,
+    }),
+    [state.volSurface, state.yieldCurve, state.greeksLandscape, state.lobCanyon, state.feedStatus]
+  );
+
+  const lobCustomMeta = useMemo(
+    () => ({
+      streamType: 'ORDERBOOK_L2',
+      orderBook: state.orderBook,
+      microstructureAi: state.ai,
+      feedStatus: state.feedStatus,
+      binaryMetrics: binaryStatsRef.current.getMetrics(),
+      syncSnapshot: syncRef.current.getAlignedSnapshot(),
+      computeTelemetry: {
+        wasmAccelerated: true,
+        transportMode: typeof SharedArrayBuffer !== 'undefined' ? 'SHARED_ARRAY_BUFFER_ATOMICS' : 'WORKER_POSTMESSAGE',
+      },
+    }),
+    [state.orderBook, state.ai, state.feedStatus]
+  );
+
+  const topoCustomMeta = useMemo(
+    () => ({
+      streamType: 'MULTI_ASSET_TOPOLOGY',
+      topology: state.topology,
+      feedStatus: state.feedStatus,
+    }),
+    [state.topology, state.feedStatus]
+  );
+
+  const quantLabCustomMeta = useMemo(
+    () => ({
+      streamType: 'MONTECARLO_BACKTEST',
+      symbol: state.symbol,
+      universe: state.universe,
+      spotPrice: state.orderBook.midPrice,
+      atmVol: Math.max(0.2, state.volSurface.rawIvMatrix[1]?.[3] || 0.55),
+      topology: state.topology,
+      backtest: state.backtest,
+      volSurface: state.volSurface,
+      yieldCurve: state.yieldCurve,
+      microstructureAi: state.ai,
+      feedStatus: state.feedStatus,
+    }),
+    [state.symbol, state.universe, state.orderBook.midPrice, state.volSurface, state.topology, state.backtest, state.yieldCurve, state.ai, state.feedStatus]
+  );
+
+  const derivativesCustomMeta = useMemo(
+    () => ({
+      streamType: 'DERIVATIVES_FLOW',
+      derivativesFlow: state.derivatives,
+      feedStatus: state.feedStatus,
+    }),
+    [state.derivatives, state.feedStatus]
+  );
+
+  // 14 Specialized Model Launchpad Containers for the Executive Summary Dashboard
+  const modelLaunchCards = useMemo(() => {
+    const mpRatio =
+      state.topology.marchenkoPasturLambdaPlus > 0
+        ? (state.topology.eigenvalues[0] || 1) / state.topology.marchenkoPasturLambdaPlus
+        : 1;
+    const atmIvPct = (state.volSurface.essvi?.essviIvMatrix[1]?.[3] ?? state.volSurface.rawIvMatrix[1]?.[3] ?? 0.55) * 100;
+    const aiHrp = state.backtest.strategies[0];
+
+    return [
+      {
+        nav: 'MOD_MONTE_CARLO' as NavMode,
+        category: 'STOCHASTIC_AI' as ModelCategoryFilter,
+        domain: 'STOCHASTIC RISK',
+        accent: '#0284C7',
+        title: 'Monte Carlo VaR / CVaR Engine',
+        desc: 'Heston stochastic vol, Merton jump-diffusion & GBM fan cones with terminal VaR tail histogram & Shock Bar.',
+        metrics: [
+          { k: 'VaR 95%', v: `-${state.monteCarlo.var95Pct.toFixed(1)}%` },
+          { k: 'CVaR 99%', v: `-${state.monteCarlo.cvar99Pct.toFixed(1)}%` },
+          { k: 'E[S_T]', v: `$${state.monteCarlo.expectedTerminalPrice.toFixed(0)}` },
+        ],
+      },
+      {
+        nav: 'MOD_3D_MST' as NavMode,
+        category: 'MICRO_ECONO' as ModelCategoryFilter,
+        domain: 'ECONOPHYSICS 3D',
+        accent: '#16A34A',
+        title: '3D Econophysics Mantegna MST',
+        desc: 'Interactive Three.js Minimum Spanning Tree force network with sector clustering, contagion crisis pulse & asset sync.',
+        metrics: [
+          { k: 'Nodes', v: `${state.topology.nodes.length}` },
+          { k: 'AR', v: `${(state.topology.absorptionRatio * 100).toFixed(1)}%` },
+          { k: 'MST L̄', v: state.topology.normalizedMstLength.toFixed(2) },
+        ],
+      },
+      {
+        nav: 'MOD_3D_VOL' as NavMode,
+        category: 'SURFACES_3D' as ModelCategoryFilter,
+        domain: 'VOLATILITY 3D',
+        accent: '#0EA5E9',
+        title: '3D Implied Vol, eSSVI & Dupire',
+        desc: 'WASM Gatheral-Jacquier eSSVI surface, analytical Dupire local volatility & crimson Durrleman g(k) < 0 heatmap.',
+        metrics: [
+          { k: 'ATM IV', v: `${atmIvPct.toFixed(1)}%` },
+          { k: 'Arb Flags', v: `${state.volSurface.arbitrageFlags.length}` },
+          { k: 'eSSVI ρ', v: (state.volSurface.essvi?.params.rho ?? -0.35).toFixed(2) },
+        ],
+      },
+      {
+        nav: 'MOD_LOB_VPIN' as NavMode,
+        category: 'MICRO_ECONO' as ModelCategoryFilter,
+        domain: 'MICROSTRUCTURE',
+        accent: '#059669',
+        title: 'L2 Order Book & Toxic Flow AI',
+        desc: 'WebGL depth ladder, Stoikov Micro-Price, CKS OFI, volume-bucketed VPIN, Isolation Forest spoofing & Whale Tape.',
+        metrics: [
+          { k: 'OFI', v: fmtSigned(state.ai.ofi, 1) },
+          { k: 'VPIN', v: `${(state.ai.vpin * 100).toFixed(0)}%` },
+          { k: 'Iso s(x)', v: state.ai.isolationAnomalyScore.toFixed(2) },
+        ],
+      },
+      {
+        nav: 'MOD_DERIBIT_GEX' as NavMode,
+        category: 'DERIVATIVES' as ModelCategoryFilter,
+        domain: 'OPTIONS GAMMA',
+        accent: '#D97706',
+        title: 'Deribit GEX & Zero-Gamma Flip',
+        desc: 'Market-maker net Gamma exposure across strikes, Zero-Gamma flip threshold, Call/Put walls & gamma squeeze trigger.',
+        metrics: [
+          { k: 'Net GEX', v: formatUsdCompact(state.derivatives.gex.totalNetGexUsd) },
+          { k: '0-GEX', v: `$${Math.round(state.derivatives.gex.zeroGammaLevel ?? state.orderBook.midPrice)}` },
+          { k: 'Regime', v: state.derivatives.gex.regime === 'POSITIVE_GAMMA_PINNING' ? '+PIN' : '-SQZ' },
+        ],
+      },
+      {
+        nav: 'MOD_HAWKES' as NavMode,
+        category: 'DERIVATIVES' as ModelCategoryFilter,
+        domain: 'POINT PROCESSES',
+        accent: '#DC2626',
+        title: 'Hawkes λ(t) Cascade Classifier',
+        desc: 'Multivariate self-exciting arrival intensity, 2×2 buy/sell branching matrix N & organic vs algorithmic cascade classifier.',
+        metrics: [
+          { k: 'λ(t)', v: `${state.derivatives.hawkes.univariate.intensity.toFixed(1)}/s` },
+          { k: 'ρ(N)', v: state.derivatives.hawkes.multivariate.spectralRadius.toFixed(2) },
+          { k: 'Cascade', v: `${(state.derivatives.hawkes.classification.cascadeProbability * 100).toFixed(0)}%` },
+        ],
+      },
+      {
+        nav: 'MOD_LIQ_HEATMAP' as NavMode,
+        category: 'DERIVATIVES' as ModelCategoryFilter,
+        domain: 'FUTURES LIQUIDITY',
+        accent: '#9333EA',
+        title: 'Liquidation & Funding Heatmap',
+        desc: 'High-DPI 2D leveraged liquidation clusters overlaid with Binance Spot depth walls, funding APR & stop-hunt markers.',
+        metrics: [
+          { k: 'Long Liq', v: formatUsdCompact(state.derivatives.liquidationHeatmap.estimatedLongLiquidationUsd) },
+          { k: 'Short Liq', v: formatUsdCompact(state.derivatives.liquidationHeatmap.estimatedShortLiquidationUsd) },
+          { k: 'Setups', v: `${state.derivatives.liquidationHeatmap.setups.length}` },
+        ],
+      },
+      {
+        nav: 'MOD_LEAD_LAG' as NavMode,
+        category: 'DERIVATIVES' as ModelCategoryFilter,
+        domain: 'PRICE DISCOVERY',
+        accent: '#2563EB',
+        title: 'Hayashi-Yoshida Lead-Lag Matrix',
+        desc: 'Asynchronous tick-by-tick price discovery covariance (-100ms..+100ms) across Binance Spot, Futures & Deribit.',
+        metrics: [
+          { k: 'Leader', v: (state.derivatives.leadLag.leader || 'TIE').replace('BINANCE_', '') },
+          { k: 'Pairs', v: `${state.derivatives.leadLag.pairs.length}` },
+          { k: 'Compute', v: `${state.derivatives.computeMicros}µs` },
+        ],
+      },
+      {
+        nav: 'MOD_2D_RMT' as NavMode,
+        category: 'MICRO_ECONO' as ModelCategoryFilter,
+        domain: 'RANDOM MATRIX',
+        accent: '#0D9488',
+        title: '2D Marchenko-Pastur RMT Matrix',
+        desc: 'Eigenvalue-clipped correlation denoising (λ > λ₊) with raw vs RMT toggle & interactive Mantegna distance inspector.',
+        metrics: [
+          { k: 'λ₁ / λ₊', v: `${mpRatio.toFixed(2)}×` },
+          { k: 'Signals', v: `${state.topology.signalEigenCount}` },
+          { k: 'Regime', v: state.topology.regime.split('_')[0] },
+        ],
+      },
+      {
+        nav: 'MOD_BACKTEST_HRP' as NavMode,
+        category: 'STOCHASTIC_AI' as ModelCategoryFilter,
+        domain: 'PORTFOLIO AI',
+        accent: '#15803D',
+        title: 'Walk-Forward Backtest & HRP',
+        desc: 'Lopez de Prado Hierarchical Risk Parity allocations, 4-strategy equity curves & Sharpe/Sortino/MaxDD tearsheet.',
+        metrics: [
+          { k: 'AI HRP', v: fmtSigned(aiHrp?.totalReturnPct ?? 0, 1, '%') },
+          { k: 'Sharpe', v: (aiHrp?.annualizedSharpe ?? 1.4).toFixed(2) },
+          { k: 'Max DD', v: `-${(aiHrp?.maxDrawdownPct ?? 4.2).toFixed(1)}%` },
+        ],
+      },
+      {
+        nav: 'MOD_3D_GREEKS' as NavMode,
+        category: 'SURFACES_3D' as ModelCategoryFilter,
+        domain: 'OPTIONS RISK 3D',
+        accent: '#4F46E5',
+        title: '3D Greeks & PnL Risk Landscape',
+        desc: 'Multi-leg institutional options book PnL %, Gamma & Vega 3D surface across Spot Shock × Volatility Shock grid.',
+        metrics: [
+          { k: 'Net Δ', v: state.greeksLandscape.netDelta.toFixed(2) },
+          { k: 'Net Γ', v: state.greeksLandscape.netGamma.toFixed(2) },
+          { k: 'Net ν', v: state.greeksLandscape.netVega.toFixed(1) },
+        ],
+      },
+      {
+        nav: 'MOD_3D_YIELD' as NavMode,
+        category: 'SURFACES_3D' as ModelCategoryFilter,
+        domain: 'MACRO RATES 3D',
+        accent: '#0F766E',
+        title: '3D Yield Curve Term-Structure',
+        desc: 'Nelson-Siegel sovereign yield curve evolution across tenors with live 2s10s / 3m10y inversion detector.',
+        metrics: [
+          { k: '2s10s', v: `${fmtSigned(state.yieldCurve.spread2s10sBps, 0)}bp` },
+          { k: '3m10y', v: `${fmtSigned(state.yieldCurve.spread3m10yBps, 0)}bp` },
+          { k: 'Curve', v: state.yieldCurve.isInverted ? 'INVERTED' : 'NORMAL' },
+        ],
+      },
+      {
+        nav: 'MOD_3D_CANYON' as NavMode,
+        category: 'SURFACES_3D' as ModelCategoryFilter,
+        domain: 'DEPTH TOPOLOGY 3D',
+        accent: '#0369A1',
+        title: '3D LOB Liquidity Canyon',
+        desc: 'Spatiotemporal bid/ask liquidity depth wall evolution across basis-point offsets and rolling time slices.',
+        metrics: [
+          { k: 'Bid Depth', v: state.ai.bidTotalDepth.toFixed(1) },
+          { k: 'Ask Depth', v: state.ai.askTotalDepth.toFixed(1) },
+          { k: 'Spread', v: `${state.orderBook.spreadBps.toFixed(1)}bp` },
+        ],
+      },
+      {
+        nav: 'MOD_RISK_OFFICER' as NavMode,
+        category: 'STOCHASTIC_AI' as ModelCategoryFilter,
+        domain: 'EXECUTIVE AI',
+        accent: '#B45309',
+        title: 'AI Chief Risk Officer Briefing',
+        desc: 'Real-time cross-panel quantitative risk memo synthesizing RMT, SVI, VPIN, Monte Carlo tail risk & Desk Action Plan.',
+        metrics: [
+          { k: 'Anomaly', v: state.ai.anomalyType.split('_')[0] },
+          { k: 'Arb Flags', v: `${state.volSurface.arbitrageFlags.length}` },
+          { k: 'Shock Bar', v: 'LIVE' },
+        ],
+      },
+    ];
+  }, [state]);
+
+  const filteredModels =
+    modelFilter === 'ALL' ? modelLaunchCards : modelLaunchCards.filter((m) => m.category === modelFilter);
+
+  const arbitragePreviewRows = useMemo(() => {
+    const vol = state.volSurface;
+    const midRowIdx = Math.min(1, vol.rawIvMatrix.length - 1);
+    return vol.moneynessGrid.slice(0, 5).map((m, cIdx) => {
+      const mkt = (vol.rawIvMatrix[midRowIdx]?.[cIdx] ?? 0.55) * 100;
+      const fit = (vol.essvi?.essviIvMatrix[midRowIdx]?.[cIdx] ?? vol.sviIvMatrix[midRowIdx]?.[cIdx] ?? 0.55) * 100;
+      const diff = mkt - fit;
+      const gVal = vol.durrlemanGMatrix?.[midRowIdx]?.[cIdx] ?? 0.85;
+      return { code: `${Math.round(m * 100)}%K`, iv: mkt, diff, gVal, violated: gVal < 0 };
+    });
   }, [state.volSurface]);
 
-  // Pricing Window rows styled directly after frame 00:05 (BID green / OFR red / WHL gray pills)
-  const pricingRows = useMemo(() => {
-    const bids = state.orderBook.bids.slice(0, 4).map((b, i) => ({
+  const pricingPreviewRows = useMemo(() => {
+    const bids = state.orderBook.bids.slice(0, 3).map((b, i) => ({
       id: `b-${i}`,
       type: 'BID' as const,
       venue: i === 0 ? 'Binance Spot' : 'Deribit Perp',
       price: b.price,
       size: b.size,
       notional: b.price * b.size,
-      bps: -((state.orderBook.midPrice - b.price) / Math.max(1e-6, state.orderBook.midPrice)) * 10000,
     }));
-    const asks = state.orderBook.asks.slice(0, 4).map((a, i) => ({
+    const asks = state.orderBook.asks.slice(0, 3).map((a, i) => ({
       id: `a-${i}`,
       type: 'OFR' as const,
       venue: i === 0 ? 'Binance Spot' : 'Futures L2',
       price: a.price,
       size: a.size,
       notional: a.price * a.size,
-      bps: ((a.price - state.orderBook.midPrice) / Math.max(1e-6, state.orderBook.midPrice)) * 10000,
     }));
-    const whales = whaleHistory.slice(0, 2).map((w) => ({
-      id: w.id,
-      type: 'WHL' as const,
-      venue: w.venue,
-      price: w.price,
-      size: w.size,
-      notional: w.notionalUsd,
-      bps: w.side === 'BUY' ? w.estimatedImpactBps : -w.estimatedImpactBps,
-    }));
-    return [...whales, ...bids, ...asks];
-  }, [state.orderBook, whaleHistory]);
-
-  // Arbitrage & Spreads rows styled after frames 00:01 & 00:05
-  const arbitrageRows = useMemo(() => {
-    const vol = state.volSurface;
-    const midRowIdx = Math.min(1, vol.rawIvMatrix.length - 1);
-    return vol.moneynessGrid.slice(0, 6).map((m, cIdx) => {
-      const mkt = (vol.rawIvMatrix[midRowIdx]?.[cIdx] ?? 0.55) * 100;
-      const fit = (vol.essvi?.essviIvMatrix[midRowIdx]?.[cIdx] ?? vol.sviIvMatrix[midRowIdx]?.[cIdx] ?? 0.55) * 100;
-      const diff = mkt - fit;
-      const gVal = vol.durrlemanGMatrix?.[midRowIdx]?.[cIdx] ?? 0.85;
-      return {
-        code: `${Math.round(m * 100)}%K`,
-        iv: mkt,
-        diff,
-        gVal,
-        violated: gVal < 0,
-      };
-    });
-  }, [state.volSurface]);
-
-  const rawPctMatrix = useMemo(
-    () => state.volSurface.rawIvMatrix.map((row) => row.map((v) => v * 100)),
-    [state.volSurface]
-  );
-  const sviPctMatrix = useMemo(
-    () => (state.volSurface.essvi?.essviIvMatrix ?? state.volSurface.sviIvMatrix).map((row) => row.map((v) => v * 100)),
-    [state.volSurface]
-  );
-
-  const renderBadge = (type: 'BID' | 'OFR' | 'WHL') => {
-    const styles: Record<'BID' | 'OFR' | 'WHL', React.CSSProperties> = {
-      BID: { background: '#DCFCE7', color: '#15803D' },
-      OFR: { background: '#FEE2E2', color: '#B91C1C' },
-      WHL: { background: '#FEF3C7', color: '#B45309' },
-    };
-    return (
-      <span
-        className="mono"
-        style={{
-          ...styles[type],
-          padding: '2px 7px',
-          borderRadius: 4,
-          fontSize: 10,
-          fontWeight: 700,
-          display: 'inline-block',
-        }}
-      >
-        {type}
-      </span>
-    );
-  };
-
-  // ============================================================================
-  // Editorial Landing View (Frames 00:00-00:02 & 00:10-00:16)
-  // ============================================================================
-  if (activeNav === 'LANDING') {
-    return (
-      <div style={{ minHeight: '100vh', background: '#FFFFFF', color: '#0F172A' }}>
-        <GlobalExecutionPortalHost />
-        {/* Clean White Editorial Navbar */}
-        <header
-          style={{
-            position: 'sticky',
-            top: 0,
-            zIndex: 40,
-            background: 'rgba(255,255,255,0.95)',
-            backdropFilter: 'blur(8px)',
-            borderBottom: '1px solid #E5E7EB',
-            padding: '14px 28px',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 16,
-            flexWrap: 'wrap',
-          }}
-        >
-          <EigenDeskBrandLogo />
-          <nav style={{ display: 'flex', alignItems: 'center', gap: 22, fontSize: 13.5, color: '#475569', fontWeight: 500 }}>
-            <a href="#benefits" style={{ color: 'inherit', textDecoration: 'none' }}>Benefits</a>
-            <a href="#accurate" style={{ color: 'inherit', textDecoration: 'none' }}>How It Works</a>
-            <a href="#engines" style={{ color: 'inherit', textDecoration: 'none' }}>Backend Modules</a>
-            <button
-              type="button"
-              onClick={() => setActiveNav('NOTIFICATIONS')}
-              style={{ background: 'none', border: 'none', color: 'inherit', cursor: 'pointer', fontSize: 13.5, fontWeight: 500 }}
-            >
-              Gmail &amp; Whales
-            </button>
-          </nav>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <button
-              type="button"
-              onClick={() => toggleGlobalExecution()}
-              style={{
-                background: '#F1F5F9',
-                border: '1px solid #CBD5E1',
-                color: '#0F172A',
-                borderRadius: 6,
-                padding: '8px 13px',
-                fontSize: 12.5,
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
-            >
-              ⚡ Execution AI
-            </button>
-            <button
-              type="button"
-              data-testid="landing-open-terminal-btn"
-              onClick={() => setActiveNav('DASHBOARD')}
-              style={{
-                background: '#0F172A',
-                border: '1px solid #0F172A',
-                color: '#FFFFFF',
-                borderRadius: 6,
-                padding: '8px 18px',
-                fontSize: 13,
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
-            >
-              Open Terminal
-            </button>
-          </div>
-        </header>
-
-        {/* Split Editorial Hero (Frame 00:13-00:15) */}
-        <section style={{ maxWidth: 1180, margin: '0 auto', padding: '54px 28px 34px' }}>
-          <div className="ed-hero-grid">
-            <h1
-              style={{
-                margin: 0,
-                fontSize: 'clamp(34px, 4.6vw, 54px)',
-                lineHeight: 1.08,
-                fontWeight: 600,
-                letterSpacing: '-0.035em',
-                color: '#0F172A',
-              }}
-            >
-              Elevate Your Quantitative Trading with{' '}
-              <span style={{ color: '#475569' }}>EigenDesk</span>
-            </h1>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
-              <p style={{ margin: 0, fontSize: 15.5, lineHeight: 1.6, color: '#475569' }}>
-                EigenDesk (QuantBosphorus) is an institutional liquidity, volatility surface, and microstructure
-                intelligence platform engineered to identify eSSVI arbitrage, Dupire local volatility dislocations,
-                whale capital flows, and 15-minute ML execution edges in real time.
-              </p>
-              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  onClick={() => setActiveNav('DASHBOARD')}
-                  style={{
-                    background: '#0F172A',
-                    color: '#FFFFFF',
-                    border: 'none',
-                    borderRadius: 6,
-                    padding: '11px 22px',
-                    fontSize: 13.5,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  Launch Live Terminal
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveNav('SURFACE_3D')}
-                  style={{
-                    background: '#FFFFFF',
-                    color: '#0F172A',
-                    border: '1px solid #CBD5E1',
-                    borderRadius: 6,
-                    padding: '11px 18px',
-                    fontSize: 13.5,
-                    fontWeight: 600,
-                    cursor: 'pointer',
-                  }}
-                >
-                  Inspect 3D eSSVI &amp; Dupire
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Panoramic Emerald-to-Gold Duotone Market Banner (Frame 00:13-00:15) */}
-          <div
-            style={{
-              marginTop: 34,
-              borderRadius: 12,
-              overflow: 'hidden',
-              background:
-                'linear-gradient(115deg, #064E3B 0%, #0F766E 36%, #3F6212 68%, #B45309 100%)',
-              padding: '28px 28px',
-              color: '#FFFFFF',
-              position: 'relative',
-              boxShadow: '0 14px 36px rgba(15, 23, 42, 0.14)',
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 14 }}>
-              <div>
-                <div className="mono" style={{ fontSize: 11, letterSpacing: '0.08em', opacity: 0.85 }}>
-                  LIVE QUANTBOSPHORUS BINARY SBE + WASM BACKEND TELEMETRY
-                </div>
-                <div style={{ fontSize: 26, fontWeight: 700, marginTop: 4 }} className="mono">
-                  {state.symbol} ${state.orderBook.midPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}{' '}
-                  <span style={{ fontSize: 13, background: 'rgba(255,255,255,0.18)', padding: '3px 9px', borderRadius: 999 }}>
-                    Spread {state.orderBook.spreadBps.toFixed(2)} bps
-                  </span>
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }} className="mono">
-                <div>
-                  <div style={{ fontSize: 10, opacity: 0.8 }}>eSSVI ATM IV</div>
-                  <div style={{ fontSize: 18, fontWeight: 700 }}>
-                    {((state.volSurface.essvi?.essviIvMatrix[1]?.[3] ?? 0.55) * 100).toFixed(1)}%
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: 10, opacity: 0.8 }}>VPIN TOXICITY</div>
-                  <div style={{ fontSize: 18, fontWeight: 700 }}>{(state.ai.vpin * 100).toFixed(1)}%</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: 10, opacity: 0.8 }}>HAWKES BRANCHING</div>
-                  <div style={{ fontSize: 18, fontWeight: 700 }}>
-                    {state.derivatives.hawkes.classification.branchingRatio.toFixed(2)}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: 10, opacity: 0.8 }}>ZERO-GAMMA FLIP</div>
-                  <div style={{ fontSize: 18, fontWeight: 700 }}>
-                    ${(state.derivatives.gex.zeroGammaLevel ?? state.orderBook.midPrice).toFixed(0)}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* "Accurate and Fast" & "Institutional Precision" Feature Preview (Frames 00:01-00:02) */}
-        <section id="accurate" style={{ maxWidth: 1180, margin: '0 auto', padding: '14px 28px 56px' }}>
-          <div className="ed-feature-grid" id="benefits">
-            <div className="ed-card" style={{ padding: 24 }}>
-              <h2 style={{ margin: '0 0 8px', fontSize: 22, fontWeight: 600 }}>Accurate and Fast</h2>
-              <p style={{ margin: '0 0 18px', fontSize: 14, color: '#475569', lineHeight: 1.6 }}>
-                WASM-accelerated Gatheral-Jacquier eSSVI calibration, Durrleman g(k) static arbitrage verification,
-                and analytical Dupire local volatility execute in sub-millisecond linear memory without blocking UI frames.
-              </p>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }} className="mono">
-                <thead>
-                  <tr style={{ color: '#94A3B8', borderBottom: '1px solid #E5E7EB', textAlign: 'left' }}>
-                    <th style={{ padding: '6px 4px' }}>STRIKE</th>
-                    <th style={{ padding: '6px 4px' }}>MKT IV</th>
-                    <th style={{ padding: '6px 4px' }}>Δ eSSVI</th>
-                    <th style={{ padding: '6px 4px', textAlign: 'right' }}>g(k)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {arbitrageRows.slice(0, 4).map((row) => (
-                    <tr key={row.code} style={{ borderBottom: '1px solid #F1F5F9' }}>
-                      <td style={{ padding: '7px 4px', fontWeight: 700 }}>{row.code}</td>
-                      <td style={{ padding: '7px 4px' }}>{row.iv.toFixed(2)}%</td>
-                      <td style={{ padding: '7px 4px', color: row.diff >= 0 ? '#16A34A' : '#DC2626', fontWeight: 600 }}>
-                        {fmtSigned(row.diff, 2, 'v')}
-                      </td>
-                      <td style={{ padding: '7px 4px', textAlign: 'right', color: row.violated ? '#DC2626' : '#15803D', fontWeight: 700 }}>
-                        {row.gVal.toFixed(3)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="ed-card" style={{ padding: 24 }} id="engines">
-              <h2 style={{ margin: '0 0 8px', fontSize: 22, fontWeight: 600 }}>Full Backend Architecture Live</h2>
-              <p style={{ margin: '0 0 14px', fontSize: 14, color: '#475569', lineHeight: 1.6 }}>
-                Every backend relay, WebAssembly math kernel, Gmail TLS notifier, and Whale Transaction radar runs live
-                inside this cloud deployment.
-              </p>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {(catalog.length > 0
-                  ? catalog.slice(0, 5)
-                  : [
-                      { id: '1', name: 'Binary SBE + MessagePack Relay', protocol: 'worker_threads + SharedArrayBuffer', status: 'ACTIVE', file: '' },
-                      { id: '2', name: 'WASM eSSVI + Analytical Dupire Local Vol', protocol: 'IEEE-754 f64 WASM 1.0', status: 'ACTIVE', file: '' },
-                      { id: '3', name: 'Registered Gmail TLS SMTP & Whale Radar', protocol: 'smtp.gmail.com:465 + SVG Toast', status: 'ACTIVE', file: '' },
-                    ]
-                ).map((eng) => (
-                  <div
-                    key={eng.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '8px 10px',
-                      borderRadius: 7,
-                      background: '#F8FAFC',
-                      border: '1px solid #E5E7EB',
-                      fontSize: 12,
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 600, color: '#0F172A' }}>{eng.name}</div>
-                      <div style={{ fontSize: 11, color: '#64748B' }}>{eng.protocol}</div>
-                    </div>
-                    <span className="mono" style={{ background: '#DCFCE7', color: '#15803D', padding: '2px 7px', borderRadius: 4, fontSize: 10, fontWeight: 700 }}>
-                      {eng.status}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <footer
-            style={{
-              marginTop: 28,
-              paddingTop: 16,
-              borderTop: '1px solid #E5E7EB',
-              display: 'flex',
-              justifyContent: 'space-between',
-              flexWrap: 'wrap',
-              gap: 10,
-              fontSize: 12,
-              color: '#64748B',
-            }}
-          >
-            <span>{STUDENT_ATTRIBUTION.shortBadge}</span>
-            <span>All 8 Quantitative Backend &amp; WASM Modules Active</span>
-          </footer>
-        </section>
-      </div>
-    );
-  }
-
-  // ============================================================================
-  // Main Institutional Trading Terminal Workspace (Frames 00:03-00:09)
-  // ============================================================================
-  const navItems: Array<{ id: NavTab; label: string; icon: string }> = [
-    { id: 'DASHBOARD', label: 'Dashboard', icon: '▦' },
-    { id: 'SURFACE_3D', label: '3D eSSVI & Dupire', icon: '◈' },
-    { id: 'PRICING_LOB', label: 'Pricing Window', icon: '⇄' },
-    { id: 'ARBITRAGE', label: 'Arbitrage Grid', icon: '⊞' },
-    { id: 'DERIVATIVES', label: 'Derivatives & GEX', icon: '∿' },
-    { id: 'TOPOLOGY_RISK', label: 'Topology & Risk', icon: '◎' },
-    { id: 'NOTIFICATIONS', label: 'Notifications', icon: '✉' },
-    { id: 'LANDING', label: 'Landing Overview', icon: '↗' },
-  ];
-
-  const hrpGroups = [
-    {
-      label: state.topology.nodes[0]?.id || 'BTC',
-      bars: [
-        { label: 'HRP Weight', value: (state.topology.nodes[0]?.hrpWeight ?? 0.22) * 100, color: '#14532D' },
-        { label: 'Vol %', value: (state.topology.nodes[0]?.volatility ?? 0.45) * 100, color: '#22C55E' },
-      ],
-    },
-    {
-      label: state.topology.nodes[1]?.id || 'ETH',
-      bars: [
-        { label: 'HRP Weight', value: (state.topology.nodes[1]?.hrpWeight ?? 0.18) * 100, color: '#14532D' },
-        { label: 'Vol %', value: (state.topology.nodes[1]?.volatility ?? 0.52) * 100, color: '#22C55E' },
-      ],
-    },
-    {
-      label: state.topology.nodes[2]?.id || 'SOL',
-      bars: [
-        { label: 'HRP Weight', value: (state.topology.nodes[2]?.hrpWeight ?? 0.14) * 100, color: '#14532D' },
-        { label: 'Vol %', value: (state.topology.nodes[2]?.volatility ?? 0.64) * 100, color: '#22C55E' },
-      ],
-    },
-  ];
+    return [...bids, ...asks];
+  }, [state.orderBook]);
 
   const balanceItems = [
     { label: 'CKS OFI', value: state.ai.ofi, display: fmtSigned(state.ai.ofi, 1) },
     { label: 'Book Imb', value: state.ai.orderBookImbalance * 100, display: fmtSigned(state.ai.orderBookImbalance * 100, 1, '%') },
     { label: 'Net GEX', value: state.derivatives.gex.totalNetGexUsd / 1e6, display: `${fmtSigned(state.derivatives.gex.totalNetGexUsd / 1e6, 1)}M` },
-    { label: 'Hawkes n', value: 0.5 - state.derivatives.hawkes.classification.branchingRatio, display: state.derivatives.hawkes.classification.branchingRatio.toFixed(2) },
-    { label: 'Micro Div', value: state.ai.microMidDivergenceBps, display: fmtSigned(state.ai.microMidDivergenceBps, 2, 'bp') },
+    { label: 'Hawkes ρ', value: 0.5 - state.derivatives.hawkes.multivariate.spectralRadius, display: state.derivatives.hawkes.multivariate.spectralRadius.toFixed(2) },
     { label: 'VPIN Safe', value: (0.5 - state.ai.vpin) * 100, display: `${(state.ai.vpin * 100).toFixed(0)}%` },
   ];
 
@@ -964,63 +1013,304 @@ export const EigenDeskWebApp: React.FC = () => {
     }
   };
 
+  // Helper to render any full Grafana panel with authentic detail and controls
+  const renderEigenDesk3D = (mode: SurfaceMode, title: string, subtitle: string, frameH = 620, standalone = true) => {
+    const opts: EigenDesk3DOptions = {
+      ...DEFAULT_EIGENDESK3D_OPTIONS,
+      surfaceMode: mode,
+      colorPalette: surfacePalette,
+      showWireframe: surfaceWireframe,
+      autoRotate: surfaceAutoRotate,
+      showSliceDrawer: true,
+      showSviOverlay: true,
+    };
+    return (
+      <GrafanaPanelFrame
+        title={title}
+        subtitle={subtitle}
+        badge="EIGENDESK 3D WEBGL PANEL"
+        height={frameH}
+        onBackToSummary={standalone ? () => setActiveNav('DASHBOARD') : undefined}
+        toolbarExtra={
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+            <select
+              aria-label="3D Color Palette"
+              value={surfacePalette}
+              onChange={(e) => setSurfacePalette(e.target.value as ColorPalette)}
+              className="mono"
+              style={{ background: '#0F172A', color: '#E2E8F0', border: '1px solid #334155', borderRadius: 4, fontSize: 10, padding: '3px 6px' }}
+            >
+              <option value="EIGEN_CYAN">EigenCyan</option>
+              <option value="VIRIDIS">Viridis</option>
+              <option value="INFERNO">Inferno</option>
+              <option value="EMERALD_CRIMSON">Emerald/Crimson</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => setSurfaceWireframe((v) => !v)}
+              className="mono"
+              style={{
+                background: surfaceWireframe ? 'rgba(56,189,248,0.2)' : '#0F172A',
+                border: '1px solid #334155',
+                color: '#E2E8F0',
+                borderRadius: 4,
+                fontSize: 10,
+                padding: '3px 7px',
+                cursor: 'pointer',
+              }}
+            >
+              Wireframe: {surfaceWireframe ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSurfaceAutoRotate((v) => !v)}
+              className="mono"
+              style={{
+                background: surfaceAutoRotate ? 'rgba(16,185,129,0.2)' : '#0F172A',
+                border: '1px solid #334155',
+                color: '#E2E8F0',
+                borderRadius: 4,
+                fontSize: 10,
+                padding: '3px 7px',
+                cursor: 'pointer',
+              }}
+            >
+              Orbit: {surfaceAutoRotate ? 'AUTO' : 'MANUAL'}
+            </button>
+          </div>
+        }
+      >
+        {({ width, height }) => (
+          <EigenDesk3DPanel
+            {...buildGrafanaPanelProps<EigenDesk3DOptions>({
+              id: 1,
+              title,
+              width,
+              height,
+              options: opts,
+              customMeta: surfaceCustomMeta,
+              eventBus: eventBusRef.current,
+              renderCounter: state.renderSeq,
+            })}
+          />
+        )}
+      </GrafanaPanelFrame>
+    );
+  };
+
+  const renderLobPanel = (frameH = 620, standalone = true) => {
+    const opts: LobPanelOptions = { ...DEFAULT_LOB_OPTIONS, maxLevels: 20, showMicroPrice: true, showTradeTape: true };
+    return (
+      <GrafanaPanelFrame
+        title={`L2 Limit Order Book Microstructure & Toxic Flow AI (${state.symbol})`}
+        subtitle="WebGL Depth Ladder • Stoikov Micro-Price • CKS OFI • VPIN Toxicity • WASM Isolation Forest Spoofing Radar • Live Whale Tape"
+        badge="LOB MICROSTRUCTURE PANEL"
+        height={frameH}
+        onBackToSummary={standalone ? () => setActiveNav('DASHBOARD') : undefined}
+      >
+        {({ width, height }) => (
+          <LobMicrostructurePanel
+            {...buildGrafanaPanelProps<LobPanelOptions>({
+              id: 2,
+              title: 'LOB Microstructure',
+              width,
+              height,
+              options: opts,
+              customMeta: lobCustomMeta,
+              eventBus: eventBusRef.current,
+              renderCounter: state.renderSeq,
+            })}
+          />
+        )}
+      </GrafanaPanelFrame>
+    );
+  };
+
+  const renderTopologyPanel = (viewMode: TopologyViewMode, title: string, subtitle: string, frameH = 620, standalone = true) => {
+    const opts: MarketTopologyOptions = { ...DEFAULT_TOPOLOGY_OPTIONS, viewMode, useDenoisedMatrix: true, autoRotateNetwork: true };
+    return (
+      <GrafanaPanelFrame
+        title={title}
+        subtitle={subtitle}
+        badge="ECONOPHYSICS RMT + MST PANEL"
+        height={frameH}
+        onBackToSummary={standalone ? () => setActiveNav('DASHBOARD') : undefined}
+      >
+        {({ width, height }) => (
+          <MarketTopologyPanel
+            {...buildGrafanaPanelProps<MarketTopologyOptions>({
+              id: 3,
+              title,
+              width,
+              height,
+              options: opts,
+              customMeta: topoCustomMeta,
+              eventBus: eventBusRef.current,
+              renderCounter: state.renderSeq,
+            })}
+          />
+        )}
+      </GrafanaPanelFrame>
+    );
+  };
+
+  const renderQuantLabPanel = (defaultTab: QuantLabTab, title: string, subtitle: string, frameH = 620, standalone = true) => {
+    const opts: QuantLabAiOptions = { ...DEFAULT_QUANTLAB_OPTIONS, defaultTab, numPaths: mcPaths, horizonDays: 30 };
+    return (
+      <GrafanaPanelFrame
+        title={title}
+        subtitle={subtitle}
+        badge="QUANTLAB AI & MONTE CARLO PANEL"
+        height={frameH}
+        onBackToSummary={standalone ? () => setActiveNav('DASHBOARD') : undefined}
+        toolbarExtra={
+          defaultTab === 'MONTE_CARLO' ? (
+            <select
+              aria-label="Monte Carlo Paths"
+              value={mcPaths}
+              onChange={(e) => setMcPaths(Number(e.target.value))}
+              className="mono"
+              style={{ background: '#0F172A', color: '#E2E8F0', border: '1px solid #334155', borderRadius: 4, fontSize: 10, padding: '3px 6px' }}
+            >
+              <option value={800}>800 Paths</option>
+              <option value={1500}>1,500 Paths</option>
+              <option value={3000}>3,000 Paths</option>
+            </select>
+          ) : undefined
+        }
+      >
+        {({ width, height }) => (
+          <QuantLabAiPanel
+            {...buildGrafanaPanelProps<QuantLabAiOptions>({
+              id: 4,
+              title,
+              width,
+              height,
+              options: opts,
+              customMeta: quantLabCustomMeta,
+              eventBus: eventBusRef.current,
+              renderCounter: state.renderSeq,
+            })}
+          />
+        )}
+      </GrafanaPanelFrame>
+    );
+  };
+
+  const renderDerivativesPanel = (defaultView: DerivativesPanelView, title: string, subtitle: string, frameH = 640, standalone = true) => {
+    const opts: DerivativesFlowPanelOptions = { ...DEFAULT_DERIVATIVES_FLOW_OPTIONS, defaultView, showStopHuntMarkers: true };
+    return (
+      <GrafanaPanelFrame
+        title={title}
+        subtitle={subtitle}
+        badge="DERIVATIVES FLOW & GEX PANEL"
+        height={frameH}
+        onBackToSummary={standalone ? () => setActiveNav('DASHBOARD') : undefined}
+      >
+        {({ width, height }) => (
+          <DerivativesFlowPanel
+            {...buildGrafanaPanelProps<DerivativesFlowPanelOptions>({
+              id: 5,
+              title,
+              width,
+              height,
+              options: opts,
+              customMeta: derivativesCustomMeta,
+              eventBus: eventBusRef.current,
+              renderCounter: state.renderSeq,
+            })}
+          />
+        )}
+      </GrafanaPanelFrame>
+    );
+  };
+
   return (
     <div style={{ display: 'flex', minHeight: '100vh', background: '#F3F5F8', color: '#0F172A' }}>
       <GlobalExecutionPortalHost />
 
-      {/* Left Collapsible White Sidebar (Frames 00:05-00:09) */}
+      {/* Left Collapsible Institutional Sidebar — Landing Overview on TOP above Dashboard, then all separated model modes */}
       <aside
+        data-testid="eigendesk-sidebar"
         className="ed-sidebar-desktop"
         style={{
-          width: sidebarCollapsed ? 68 : 226,
+          width: sidebarCollapsed ? 68 : 246,
           flexShrink: 0,
           background: '#FFFFFF',
           borderRight: '1px solid #E5E7EB',
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          padding: sidebarCollapsed ? '14px 10px' : '16px 14px',
+          padding: sidebarCollapsed ? '14px 8px' : '14px 12px',
           transition: 'width 180ms ease',
+          position: 'sticky',
+          top: 0,
+          height: '100vh',
+          overflowY: 'auto',
         }}
       >
         <div>
-          <div style={{ padding: '2px 4px 18px', cursor: 'pointer' }} onClick={() => setActiveNav('LANDING')}>
+          <div style={{ padding: '2px 4px 14px', cursor: 'pointer' }} onClick={() => setActiveNav('LANDING')}>
             <EigenDeskBrandLogo compact={sidebarCollapsed} />
           </div>
 
-          <nav style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {navItems.map((item) => {
-              const active = activeNav === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveNav(item.id)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                    padding: sidebarCollapsed ? '9px 10px' : '9px 11px',
-                    borderRadius: 7,
-                    border: 'none',
-                    background: active ? '#F1F5F9' : 'transparent',
-                    color: active ? '#0F172A' : '#64748B',
-                    fontWeight: active ? 700 : 500,
-                    fontSize: 13,
-                    cursor: 'pointer',
-                    textAlign: 'left',
-                    justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
-                  }}
-                >
-                  <span style={{ fontSize: 14, width: 18, textAlign: 'center' }}>{item.icon}</span>
-                  {!sidebarCollapsed && <span>{item.label}</span>}
-                </button>
-              );
-            })}
+          <nav aria-label="Quantitative Models Navigation" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {SIDEBAR_SECTIONS.map((sec) => (
+              <div key={sec.title} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                {!sidebarCollapsed && (
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      letterSpacing: '0.07em',
+                      color: '#94A3B8',
+                      padding: '2px 8px 3px',
+                    }}
+                  >
+                    {sec.title}
+                  </div>
+                )}
+                {sec.items.map((item) => {
+                  const active = activeNav === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      data-testid={`nav-${item.id}`}
+                      title={item.label}
+                      onClick={() => setActiveNav(item.id)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: sidebarCollapsed ? '7px 8px' : '7px 9px',
+                        borderRadius: 7,
+                        border: active ? '1px solid #CBD5E1' : '1px solid transparent',
+                        background: active ? '#0F172A' : 'transparent',
+                        color: active ? '#FFFFFF' : '#475569',
+                        fontWeight: active ? 700 : 500,
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                        justifyContent: sidebarCollapsed ? 'center' : 'flex-start',
+                      }}
+                    >
+                      <span style={{ fontSize: 13, width: 17, textAlign: 'center', flexShrink: 0 }}>{item.icon}</span>
+                      {!sidebarCollapsed && (
+                        <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {item.label}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 12, borderTop: '1px solid #F1F5F9' }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 9, paddingTop: 12, marginTop: 12, borderTop: '1px solid #F1F5F9' }}>
           <button
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
@@ -1028,27 +1318,18 @@ export const EigenDeskWebApp: React.FC = () => {
               background: 'transparent',
               border: 'none',
               color: '#475569',
-              fontSize: 12.5,
+              fontSize: 12,
               fontWeight: 600,
               cursor: 'pointer',
               textAlign: sidebarCollapsed ? 'center' : 'left',
-              padding: '4px 6px',
+              padding: '3px 6px',
             }}
           >
             {sidebarCollapsed ? '»' : '« Collapse Sidebar'}
           </button>
 
           {!sidebarCollapsed && (
-            <div
-              style={{
-                background: '#0F172A',
-                color: '#FFFFFF',
-                borderRadius: 7,
-                padding: '9px 10px',
-                fontSize: 11,
-                lineHeight: 1.4,
-              }}
-            >
+            <div style={{ background: '#0F172A', color: '#FFFFFF', borderRadius: 7, padding: '8px 10px', fontSize: 11, lineHeight: 1.4 }}>
               <div style={{ fontWeight: 700 }}>{STUDENT_ATTRIBUTION.studentName}</div>
               <div className="mono" style={{ color: '#94A3B8', fontSize: 10 }}>
                 {STUDENT_ATTRIBUTION.studentId} • Boğaziçi MIS 233
@@ -1058,8 +1339,8 @@ export const EigenDeskWebApp: React.FC = () => {
         </div>
       </aside>
 
-      {/* Main Right Workspace */}
-      <main style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', paddingBottom: 68 }}>
+      {/* Main Workspace Area */}
+      <main style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', paddingBottom: 72 }}>
         {/* Mobile Quick Nav Bar */}
         <div
           className="ed-mobile-tabs"
@@ -1069,36 +1350,45 @@ export const EigenDeskWebApp: React.FC = () => {
             borderBottom: '1px solid #E5E7EB',
             padding: '10px 14px',
             alignItems: 'center',
-            justifyContent: 'space-between',
             gap: 8,
             overflowX: 'auto',
           }}
         >
           <EigenDeskBrandLogo compact />
-          <div style={{ display: 'flex', gap: 6 }}>
-            {(['DASHBOARD', 'SURFACE_3D', 'NOTIFICATIONS', 'LANDING'] as NavTab[]).map((t) => (
-              <button
-                key={t}
-                type="button"
-                onClick={() => setActiveNav(t)}
-                style={{
-                  background: activeNav === t ? '#0F172A' : '#F1F5F9',
-                  color: activeNav === t ? '#FFFFFF' : '#334155',
-                  border: 'none',
-                  borderRadius: 6,
-                  padding: '5px 9px',
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                {t.replace('_', ' ')}
-              </button>
-            ))}
-          </div>
+          {(
+            [
+              ['LANDING', 'Overview'],
+              ['DASHBOARD', 'Summary'],
+              ['MOD_MONTE_CARLO', 'Monte Carlo'],
+              ['MOD_3D_MST', '3D MST'],
+              ['MOD_3D_VOL', '3D Vol'],
+              ['MOD_LOB_VPIN', 'LOB'],
+              ['MOD_DERIV_QUAD', 'Derivatives'],
+              ['NOTIFICATIONS', 'Alerts'],
+            ] as Array<[NavMode, string]>
+          ).map(([id, lbl]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveNav(id)}
+              style={{
+                background: activeNav === id ? '#0F172A' : '#F1F5F9',
+                color: activeNav === id ? '#FFFFFF' : '#334155',
+                border: 'none',
+                borderRadius: 6,
+                padding: '5px 9px',
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              {lbl}
+            </button>
+          ))}
         </div>
 
-        {/* Top Preset & Removable Module Chip Bar (Exact Match to Frame 00:05) */}
+        {/* Top Institutional Preset, Symbol & Live Stream Bar */}
         <header
           style={{
             background: '#FFFFFF',
@@ -1112,7 +1402,7 @@ export const EigenDeskWebApp: React.FC = () => {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', position: 'relative' }}>
-            <span style={{ fontSize: 12, color: '#64748B', fontWeight: 500 }}>Market Preset</span>
+            <span style={{ fontSize: 12, color: '#64748B', fontWeight: 500 }}>Desk Preset</span>
             <button
               type="button"
               onClick={() => setShowPresetMenu((v) => !v)}
@@ -1175,27 +1465,27 @@ export const EigenDeskWebApp: React.FC = () => {
               </div>
             )}
 
-            {/* Removable Workspace Filter Pills */}
-            {activeChips.map((chip) => (
-              <span
-                key={chip}
-                className="ed-chip"
-                onClick={() => setActiveChips((prev) => prev.filter((c) => c !== chip))}
-              >
-                {chip} <span style={{ color: '#94A3B8' }}>×</span>
-              </span>
-            ))}
-            {activeChips.length < 4 && (
-              <button
-                type="button"
-                className="ed-chip"
-                onClick={() =>
-                  setActiveChips(['Pricing Window', 'Arbitrage Spreads', '3D & Topology Map', 'Flow Balances'])
-                }
-              >
-                + Restore All
-              </button>
-            )}
+            <button
+              type="button"
+              className="ed-chip"
+              onClick={() => setActiveNav('GRAFANA_COCKPIT')}
+            >
+              ❖ All 5 Grafana Panels
+            </button>
+            <button
+              type="button"
+              className="ed-chip"
+              onClick={() => setActiveNav('MOD_MONTE_CARLO')}
+            >
+              ∿ Monte Carlo
+            </button>
+            <button
+              type="button"
+              className="ed-chip"
+              onClick={() => setActiveNav('MOD_3D_MST')}
+            >
+              ◎ 3D Mantegna MST
+            </button>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1264,78 +1554,564 @@ export const EigenDeskWebApp: React.FC = () => {
           </div>
         </header>
 
-        {/* Body Content */}
+        {/* Active View Content */}
         <div style={{ padding: 16 }}>
-          {/* Focused View: Full 3D eSSVI & Dupire Surface Inspector */}
-          {activeNav === 'SURFACE_3D' && (
-            <div className="ed-card" style={{ padding: 16 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 10 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>
-                    3D Extended Surface SVI (eSSVI), Analytical Dupire Local Vol &amp; Arbitrage Heatmap
-                  </h2>
-                  <div className="mono" style={{ fontSize: 11.5, color: '#64748B', marginTop: 3 }}>
-                    {state.volSurface.essvi
-                      ? `ρ=${state.volSurface.essvi.params.rho.toFixed(3)} • η=${state.volSurface.essvi.params.eta.toFixed(3)} • γ=${state.volSurface.essvi.params.gamma.toFixed(3)} • RMSE ${(state.volSurface.essvi.rmseIv * 100).toFixed(2)}v • Zero-Copy SAB Active`
-                      : 'Calibrating eSSVI surface...'}
+          {/* 1. LANDING OVERVIEW (Top Menu Item Above Dashboard) */}
+          {activeNav === 'LANDING' && (
+            <div style={{ maxWidth: 1180, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 22 }}>
+              <div className="ed-card" style={{ padding: '34px 28px', background: '#FFFFFF' }}>
+                <div className="ed-hero-grid">
+                  <h1
+                    style={{
+                      margin: 0,
+                      fontSize: 'clamp(30px, 4vw, 48px)',
+                      lineHeight: 1.08,
+                      fontWeight: 600,
+                      letterSpacing: '-0.035em',
+                      color: '#0F172A',
+                    }}
+                  >
+                    Elevate Your Quantitative Trading with <span style={{ color: '#475569' }}>EigenDesk</span>
+                  </h1>
+
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+                    <p style={{ margin: 0, fontSize: 15, lineHeight: 1.6, color: '#475569' }}>
+                      EigenDesk (QuantBosphorus) unifies full Grafana-grade 3D WebGL volatility surfaces (eSSVI &amp; Dupire),
+                      3D Econophysics Mantegna MST networks, Heston/Merton Monte Carlo VaR/CVaR, Derivatives GEX/Hawkes flow,
+                      real-time Whale alerts, and Gmail notifications in one cloud terminal.
+                    </p>
+                    <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        data-testid="landing-open-terminal-btn"
+                        onClick={() => setActiveNav('DASHBOARD')}
+                        style={{
+                          background: '#0F172A',
+                          color: '#FFFFFF',
+                          border: 'none',
+                          borderRadius: 6,
+                          padding: '10px 20px',
+                          fontSize: 13,
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Open Dashboard Summary
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveNav('GRAFANA_COCKPIT')}
+                        style={{
+                          background: '#FFFFFF',
+                          color: '#0F172A',
+                          border: '1px solid #CBD5E1',
+                          borderRadius: 6,
+                          padding: '10px 16px',
+                          fontSize: 13,
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Launch Full 5-Panel Grafana Cockpit
+                      </button>
+                    </div>
                   </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {(
-                    [
-                      ['IMPLIED_VOL', 'Implied Vol'],
-                      ['DUPIRE_LOCAL_VOL', 'Dupire Local Vol'],
-                      ['ARBITRAGE_HEATMAP', 'Arb Heatmap'],
-                    ] as Array<[VolShaderOverlayMode, string]>
-                  ).map(([m, lbl]) => (
-                    <button
-                      key={m}
-                      type="button"
-                      onClick={() => setVolShaderMode(m)}
-                      style={{
-                        background: volShaderMode === m ? (m === 'ARBITRAGE_HEATMAP' ? '#DC2626' : '#0F172A') : '#F1F5F9',
-                        color: volShaderMode === m ? '#FFFFFF' : '#334155',
-                        border: 'none',
-                        borderRadius: 6,
-                        padding: '6px 11px',
-                        fontSize: 11.5,
-                        fontWeight: 600,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
+
+                {/* Signature Emerald-to-Gold Duotone Market Banner */}
+                <div
+                  style={{
+                    marginTop: 28,
+                    borderRadius: 10,
+                    background: 'linear-gradient(115deg, #064E3B 0%, #0F766E 36%, #3F6212 68%, #B45309 100%)',
+                    padding: '22px 24px',
+                    color: '#FFFFFF',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 14,
+                  }}
+                >
+                  <div>
+                    <div className="mono" style={{ fontSize: 10.5, letterSpacing: '0.08em', opacity: 0.85 }}>
+                      LIVE BINARY SBE + WASM + SHAREDARRAYBUFFER TELEMETRY
+                    </div>
+                    <div className="mono" style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>
+                      {state.symbol} ${state.orderBook.midPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}
+                    </div>
+                  </div>
+                  <div className="mono" style={{ display: 'flex', gap: 18, flexWrap: 'wrap' }}>
+                    <div>
+                      <div style={{ fontSize: 10, opacity: 0.8 }}>eSSVI ATM IV</div>
+                      <div style={{ fontSize: 17, fontWeight: 700 }}>
+                        {((state.volSurface.essvi?.essviIvMatrix[1]?.[3] ?? 0.55) * 100).toFixed(1)}%
+                      </div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, opacity: 0.8 }}>VaR 95%</div>
+                      <div style={{ fontSize: 17, fontWeight: 700 }}>-{state.monteCarlo.var95Pct.toFixed(1)}%</div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, opacity: 0.8 }}>VPIN</div>
+                      <div style={{ fontSize: 17, fontWeight: 700 }}>{(state.ai.vpin * 100).toFixed(1)}%</div>
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 10, opacity: 0.8 }}>ZERO-GAMMA</div>
+                      <div style={{ fontSize: 17, fontWeight: 700 }}>
+                        ${Math.round(state.derivatives.gex.zeroGammaLevel ?? state.orderBook.midPrice)}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
-              <div style={{ background: '#0B111E', borderRadius: 10, overflow: 'hidden' }}>
-                <ThreeSurfaceViewport
-                  width={920}
-                  height={440}
-                  zMatrix={rawPctMatrix}
-                  overlayZMatrix={sviPctMatrix}
-                  xLabels={state.volSurface.moneynessGrid.map((m) => `${Math.round(m * 100)}%`)}
-                  yLabels={state.volSurface.maturityLabels}
-                  zUnit="%"
-                  palette="EIGEN_CYAN"
-                  showWireframe
-                  showOverlay
-                  autoRotate
-                  cameraPreset="ISO"
-                  paused={globalExecPaused}
-                  shaderMode={volShaderMode}
-                  onChangeShaderMode={setVolShaderMode}
-                  localVolZMatrix={state.volSurface.dupireLocalVolMatrix}
-                  durrlemanGMatrix={state.volSurface.durrlemanGMatrix}
-                  partialWTMatrix={state.volSurface.essvi?.marketArbitrageReport.partialWTMatrix}
-                  arbitrageHeatmapMatrix={state.volSurface.arbitrageHeatmapMatrix}
-                  zeroCopyViews={zeroCopyViews}
-                />
+
+              <div className="ed-feature-grid">
+                <div className="ed-card" style={{ padding: 20 }}>
+                  <h2 style={{ margin: '0 0 8px', fontSize: 19, fontWeight: 600 }}>Accurate and Fast</h2>
+                  <p style={{ margin: '0 0 14px', fontSize: 13.5, color: '#475569', lineHeight: 1.55 }}>
+                    Every Grafana panel executes full institutional mathematics natively: WASM eSSVI calibration, analytical Dupire local vol,
+                    Mantegna 3D MST econophysics, Heston/Merton Monte Carlo, Hawkes intensity, and Hayashi-Yoshida lead-lag.
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button type="button" className="ed-chip" onClick={() => setActiveNav('MOD_MONTE_CARLO')}>
+                      Open Monte Carlo →
+                    </button>
+                    <button type="button" className="ed-chip" onClick={() => setActiveNav('MOD_3D_MST')}>
+                      Open 3D Mantegna MST →
+                    </button>
+                    <button type="button" className="ed-chip" onClick={() => setActiveNav('MOD_3D_VOL')}>
+                      Open 3D eSSVI &amp; Dupire →
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ed-card" style={{ padding: 20 }}>
+                  <h2 style={{ margin: '0 0 8px', fontSize: 19, fontWeight: 600 }}>Active Cloud Backend Modules</h2>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {(catalog.length > 0
+                      ? catalog.slice(0, 5)
+                      : [
+                          { id: '1', name: 'Binary SBE + MessagePack Relay', protocol: 'worker_threads + SharedArrayBuffer', status: 'ACTIVE', file: '' },
+                          { id: '2', name: 'WASM eSSVI + Analytical Dupire Local Vol', protocol: 'IEEE-754 f64 WASM 1.0', status: 'ACTIVE', file: '' },
+                          { id: '3', name: 'Registered Gmail TLS SMTP & Whale Radar', protocol: 'smtp.gmail.com:465 + SVG Toast', status: 'ACTIVE', file: '' },
+                        ]
+                    ).map((eng) => (
+                      <div
+                        key={eng.id}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '6px 9px',
+                          borderRadius: 6,
+                          background: '#F8FAFC',
+                          border: '1px solid #E5E7EB',
+                          fontSize: 11.5,
+                        }}
+                      >
+                        <span style={{ fontWeight: 600 }}>{eng.name}</span>
+                        <span className="mono" style={{ background: '#DCFCE7', color: '#15803D', padding: '1px 6px', borderRadius: 4, fontSize: 9.5, fontWeight: 700 }}>
+                          {eng.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
           )}
 
-          {/* Focused View: Notifications (Gmail + Whale Radar Console) */}
+          {/* 2. DASHBOARD SUMMARY PAGE (Executive Summary KPIs + Clickable Model Launchpad Containers) */}
+          {activeNav === 'DASHBOARD' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              {/* Executive Market Summary KPI Strip */}
+              <div className="ed-kpi-strip">
+                {[
+                  {
+                    label: `${state.symbol} LIVE SPOT`,
+                    value: `$${state.orderBook.midPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })}`,
+                    sub: `Spread ${state.orderBook.spreadBps.toFixed(2)} bps`,
+                    color: '#0F172A',
+                  },
+                  {
+                    label: 'eSSVI ATM IV / ARBS',
+                    value: `${((state.volSurface.essvi?.essviIvMatrix[1]?.[3] ?? 0.55) * 100).toFixed(1)}%`,
+                    sub: `${state.volSurface.arbitrageFlags.length} static arb flags`,
+                    color: '#0284C7',
+                  },
+                  {
+                    label: 'MONTE CARLO VaR 95%',
+                    value: `-${state.monteCarlo.var95Pct.toFixed(1)}%`,
+                    sub: `CVaR 99%: -${state.monteCarlo.cvar99Pct.toFixed(1)}%`,
+                    color: '#DC2626',
+                  },
+                  {
+                    label: 'RMT / MST REGIME',
+                    value: state.topology.regime.split('_')[0],
+                    sub: `AR ${(state.topology.absorptionRatio * 100).toFixed(1)}% • MST L̄=${state.topology.normalizedMstLength.toFixed(2)}`,
+                    color: '#16A34A',
+                  },
+                  {
+                    label: 'VPIN & SPOOFING AI',
+                    value: `${(state.ai.vpin * 100).toFixed(0)}%`,
+                    sub: `Iso s(x)=${state.ai.isolationAnomalyScore.toFixed(2)} • ${state.ai.anomalyType}`,
+                    color: state.ai.vpin > 0.6 ? '#DC2626' : '#0F172A',
+                  },
+                  {
+                    label: 'DERIBIT NET GEX',
+                    value: formatUsdCompact(state.derivatives.gex.totalNetGexUsd),
+                    sub: `0-GEX $${Math.round(state.derivatives.gex.zeroGammaLevel ?? state.orderBook.midPrice)}`,
+                    color: state.derivatives.gex.totalNetGexUsd >= 0 ? '#15803D' : '#DC2626',
+                  },
+                ].map((kpi) => (
+                  <div key={kpi.label} className="ed-card" style={{ padding: '11px 13px' }}>
+                    <div className="mono" style={{ fontSize: 9.5, fontWeight: 700, color: '#64748B' }}>
+                      {kpi.label}
+                    </div>
+                    <div className="mono" style={{ fontSize: 18, fontWeight: 800, color: kpi.color, marginTop: 3 }}>
+                      {kpi.value}
+                    </div>
+                    <div className="mono" style={{ fontSize: 10, color: '#64748B', marginTop: 2 }}>
+                      {kpi.sub}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Specialized Quantitative Models Launchpad Section */}
+              <section className="ed-card" style={{ padding: 16 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 16.5, fontWeight: 700 }}>
+                      Quantitative Models &amp; Full Grafana Panel Hub
+                    </h2>
+                    <div style={{ fontSize: 12, color: '#64748B', marginTop: 2 }}>
+                      Click any model container below (or select it from the left menu) to open the complete, un-simplified Grafana interface.
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {(
+                      [
+                        ['ALL', `All Models (${modelLaunchCards.length})`],
+                        ['SURFACES_3D', '3D Surfaces'],
+                        ['MICRO_ECONO', 'Microstructure & MST'],
+                        ['STOCHASTIC_AI', 'Monte Carlo & AI'],
+                        ['DERIVATIVES', 'Derivatives & GEX'],
+                      ] as Array<[ModelCategoryFilter, string]>
+                    ).map(([cat, lbl]) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setModelFilter(cat)}
+                        style={{
+                          background: modelFilter === cat ? '#0F172A' : '#F1F5F9',
+                          color: modelFilter === cat ? '#FFFFFF' : '#475569',
+                          border: 'none',
+                          borderRadius: 6,
+                          padding: '5px 10px',
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setActiveNav('GRAFANA_COCKPIT')}
+                      style={{
+                        background: '#16A34A',
+                        color: '#FFFFFF',
+                        border: 'none',
+                        borderRadius: 6,
+                        padding: '5px 11px',
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      ❖ Open Full 5-Panel Grafana Cockpit
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ed-model-grid">
+                  {filteredModels.map((card) => (
+                    <button
+                      key={card.nav}
+                      type="button"
+                      data-testid={`model-card-${card.nav}`}
+                      className="ed-model-card"
+                      onClick={() => setActiveNav(card.nav)}
+                    >
+                      <div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                          <span
+                            className="mono"
+                            style={{
+                              fontSize: 9.5,
+                              fontWeight: 700,
+                              color: card.accent,
+                              background: `${card.accent}16`,
+                              padding: '2px 7px',
+                              borderRadius: 4,
+                            }}
+                          >
+                            {card.domain}
+                          </span>
+                          <span className="mono" style={{ fontSize: 10, color: '#64748B', fontWeight: 600 }}>
+                            Grafana View →
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 14, fontWeight: 700, color: '#0F172A', marginBottom: 4 }}>
+                          {card.title}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: '#64748B', lineHeight: 1.45 }}>
+                          {card.desc}
+                        </div>
+                      </div>
+
+                      <div
+                        className="mono"
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+                          gap: 6,
+                          paddingTop: 8,
+                          borderTop: '1px solid #F1F5F9',
+                        }}
+                      >
+                        {card.metrics.map((m) => (
+                          <div key={m.k}>
+                            <div style={{ fontSize: 9, color: '#94A3B8' }}>{m.k}</div>
+                            <div style={{ fontSize: 11.5, fontWeight: 700, color: '#0F172A' }}>{m.v}</div>
+                          </div>
+                        ))}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              {/* Executive Market Summary Row (Owari Editorial Tables + Live Curve + Flow Balances) */}
+              <div className="ed-bento">
+                <div className="ed-card" style={{ padding: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>Pricing Window Summary</span>
+                    <button type="button" className="ed-chip" style={{ fontSize: 10.5 }} onClick={() => setActiveNav('MOD_LOB_VPIN')}>
+                      Full LOB →
+                    </button>
+                  </div>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }} className="mono">
+                    <thead>
+                      <tr style={{ color: '#94A3B8', fontSize: 10, borderBottom: '1px solid #E5E7EB', textAlign: 'left' }}>
+                        <th style={{ padding: '4px 2px' }}>TYPE</th>
+                        <th style={{ padding: '4px 2px' }}>PRICE</th>
+                        <th style={{ padding: '4px 2px' }}>SIZE</th>
+                        <th style={{ padding: '4px 2px', textAlign: 'right' }}>NOTIONAL</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {pricingPreviewRows.map((row) => (
+                        <tr key={row.id} style={{ borderBottom: '1px solid #F1F5F9' }}>
+                          <td style={{ padding: '5px 2px' }}>
+                            <span
+                              style={{
+                                background: row.type === 'BID' ? '#DCFCE7' : '#FEE2E2',
+                                color: row.type === 'BID' ? '#15803D' : '#B91C1C',
+                                padding: '2px 6px',
+                                borderRadius: 4,
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                              }}
+                            >
+                              {row.type}
+                            </span>
+                          </td>
+                          <td style={{ padding: '5px 2px', fontWeight: 700 }}>${row.price.toFixed(2)}</td>
+                          <td style={{ padding: '5px 2px' }}>{row.size.toFixed(3)}</td>
+                          <td style={{ padding: '5px 2px', textAlign: 'right' }}>{formatUsdCompact(row.notional)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="ed-card" style={{ padding: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>Spot &amp; Stoikov Micro-Price Pulse</span>
+                    <button type="button" className="ed-chip" style={{ fontSize: 10.5 }} onClick={() => setActiveNav('MOD_3D_VOL')}>
+                      3D eSSVI →
+                    </button>
+                  </div>
+                  <InteractiveAreaLineChart
+                    series={[
+                      { id: 'mid', label: `${symbol} Spot Mid`, color: '#16A34A', values: state.priceSeries, fillArea: true },
+                      { id: 'micro', label: 'Stoikov Micro-Price', color: '#0F172A', values: state.microSeries, dashed: true },
+                    ]}
+                    xLabels={state.timeLabels}
+                    height={155}
+                    decimals={1}
+                  />
+                </div>
+
+                <div className="ed-card" style={{ padding: 14 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>Arbitrage &amp; Flow Summary</span>
+                    <button type="button" className="ed-chip" style={{ fontSize: 10.5 }} onClick={() => setActiveNav('MOD_DERIV_QUAD')}>
+                      Derivatives →
+                    </button>
+                  </div>
+                  <DivergingBalanceBars items={balanceItems} />
+                  <div className="mono" style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid #F1F5F9', fontSize: 10.5, color: '#64748B', display: 'flex', justifyContent: 'space-between' }}>
+                    <span>30D eSSVI Strikes: {arbitragePreviewRows.length}</span>
+                    <span style={{ color: '#15803D', fontWeight: 700 }}>
+                      min g(k)={(state.volSurface.essvi?.essviArbitrageReport.minDurrlemanG ?? 0.5).toFixed(2)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 3. FULL 5-PANEL GRAFANA MULTI-SCREEN COCKPIT */}
+          {activeNav === 'GRAFANA_COCKPIT' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <div className="ed-cockpit-grid">
+                {renderEigenDesk3D(
+                  'IMPLIED_VOL_SURFACE',
+                  'EigenDesk 3D Volatility Surface, eSSVI & Analytical Dupire Local Vol',
+                  'Interactive Three.js WebGL Surface • 2D Smile Inspector • Durrleman g(k) Arbitrage Heatmap',
+                  470,
+                  false
+                )}
+                {renderLobPanel(470, false)}
+                {renderTopologyPanel(
+                  'SPLIT_VIEW',
+                  '3D Econophysics Mantegna MST & Marchenko-Pastur RMT Matrix',
+                  'Three.js 3D Minimum Spanning Tree Network • RMT Eigen-Denoised Correlation Heatmap',
+                  470,
+                  false
+                )}
+                {renderQuantLabPanel(
+                  'MONTE_CARLO',
+                  'QuantLab AI — Monte Carlo VaR/CVaR, Backtester & Chief Risk Officer',
+                  'Heston / Merton / GBM Cones • Walk-Forward HRP Tearsheet • Cross-Panel Shock Bar',
+                  470,
+                  false
+                )}
+              </div>
+              {renderDerivativesPanel(
+                'SPLIT_QUAD',
+                'Derivatives Flow Desk — Liquidation Heatmap, Hawkes λ(t), Deribit GEX & Hayashi-Yoshida Lead-Lag',
+                'Full 4-Quadrant Derivatives Analytics Suite',
+                540,
+                false
+              )}
+            </div>
+          )}
+
+          {/* 4. DEDICATED FULL-DETAIL GRAFANA MODEL VIEWS (Separated Left-Sidebar Modes) */}
+          {activeNav === 'MOD_3D_VOL' &&
+            renderEigenDesk3D(
+              'IMPLIED_VOL_SURFACE',
+              '3D Implied Volatility Surface, eSSVI & Analytical Dupire Local Volatility',
+              'Full Grafana Panel • WASM Gatheral-Jacquier eSSVI • Toggle Implied Vol / Dupire Local Vol / Crimson Arbitrage Heatmap • 2D Smile Drawer'
+            )}
+          {activeNav === 'MOD_3D_YIELD' &&
+            renderEigenDesk3D(
+              'YIELD_CURVE_SURFACE',
+              '3D Sovereign Yield Curve Term-Structure Evolution',
+              'Full Grafana Panel • Nelson-Siegel 3D Surface • Live 2s10s & 3m10y Spread Inversion Detector'
+            )}
+          {activeNav === 'MOD_3D_GREEKS' &&
+            renderEigenDesk3D(
+              'GREEKS_RISK_LANDSCAPE',
+              '3D Portfolio Greeks & PnL Risk Landscape (Spot × Vol Shocks)',
+              'Full Grafana Panel • Institutional Multi-Leg Book PnL %, Gamma & Vega 3D Manifold'
+            )}
+          {activeNav === 'MOD_3D_CANYON' &&
+            renderEigenDesk3D(
+              'LOB_LIQUIDITY_CANYON',
+              '3D Spatiotemporal Limit Order Book Liquidity Canyon',
+              'Full Grafana Panel • Bid/Ask Depth Walls across Basis-Point Offsets & Time Slices'
+            )}
+
+          {activeNav === 'MOD_LOB_VPIN' && renderLobPanel(640, true)}
+
+          {activeNav === 'MOD_3D_MST' &&
+            renderTopologyPanel(
+              '3D_MST_NETWORK',
+              '3D Econophysics Mantegna Minimum Spanning Tree (MST) Network',
+              'Full Grafana Panel • Interactive Three.js 3D Force-Directed Asset Network • Absorption Ratio (AR), MP λ₁/λ₊ & Crisis Contagion Mode'
+            )}
+          {activeNav === 'MOD_2D_RMT' &&
+            renderTopologyPanel(
+              '2D_RMT_HEATMAP',
+              '2D Marchenko-Pastur Random Matrix Theory (RMT) Correlation Matrix',
+              'Full Grafana Panel • RMT Eigen-Clipped vs Raw Sample Correlation • Interactive ρ & Mantegna Distance Inspector'
+            )}
+          {activeNav === 'MOD_TOPO_SPLIT' &&
+            renderTopologyPanel(
+              'SPLIT_VIEW',
+              'Econophysics Topology Split View (3D Mantegna MST + 2D RMT Heatmap)',
+              'Full Grafana Panel • Synchronized 3D MST Network & Marchenko-Pastur Denoised Matrix'
+            )}
+
+          {activeNav === 'MOD_MONTE_CARLO' &&
+            renderQuantLabPanel(
+              'MONTE_CARLO',
+              'Stochastic Monte Carlo VaR / CVaR Engine (Heston, Merton Jump & GBM)',
+              'Full Grafana Panel • Off-Main-Thread Simulation • P5–P95 Fan Cone • Interactive Crosshair • Terminal VaR Tail Histogram • Cross-Panel Shock Bar'
+            )}
+          {activeNav === 'MOD_BACKTEST_HRP' &&
+            renderQuantLabPanel(
+              'BACKTEST_HRP',
+              'Walk-Forward Strategy Backtester & Lopez de Prado HRP Portfolio',
+              'Full Grafana Panel • 4-Strategy Equity Curves • Hierarchical Risk Parity Weight Bars • Institutional Sharpe/Sortino/MaxDD Tearsheet'
+            )}
+          {activeNav === 'MOD_RISK_OFFICER' &&
+            renderQuantLabPanel(
+              'AI_RISK_OFFICER',
+              'Quantitative AI Chief Risk Officer Briefing & Stress Shock Desk',
+              'Full Grafana Panel • Live Cross-Panel Risk Score, 4-Section Institutional Risk Memo & Desk Action Plan'
+            )}
+
+          {activeNav === 'MOD_DERIV_QUAD' &&
+            renderDerivativesPanel(
+              'SPLIT_QUAD',
+              'Derivatives Flow Quad Desk (Liquidation Heatmap, Hawkes, GEX & Lead-Lag)',
+              'Full Grafana Panel • 4 Real-Time Derivatives Microstructure Engines Synchronized on Exchange Event Timestamp (E)'
+            )}
+          {activeNav === 'MOD_LIQ_HEATMAP' &&
+            renderDerivativesPanel(
+              'LIQ_HEATMAP',
+              '2D Liquidation & Funding Rate Stop-Hunt Heatmap',
+              'Full Grafana Panel • High-DPI Canvas Heatmap • Leveraged Long/Short Liquidation Clusters • Spot Depth Walls • Stop-Hunt Setups'
+            )}
+          {activeNav === 'MOD_HAWKES' &&
+            renderDerivativesPanel(
+              'HAWKES_CASCADE',
+              'Multivariate Hawkes λ(t) Self-Exciting Intensity & Cascade Classifier',
+              'Full Grafana Panel • Real-Time λ(t) Rate • Spectral Radius ρ(N) • 2×2 Buy/Sell Branching Matrix • Organic vs Algorithmic Cascade Probability'
+            )}
+          {activeNav === 'MOD_DERIBIT_GEX' &&
+            renderDerivativesPanel(
+              'DERIBIT_GEX',
+              'Deribit Gamma Exposure (GEX) & Zero-Gamma Flip Calculator',
+              'Full Grafana Panel • Net Market-Maker Gamma per Strike • Zero-Gamma Flip Marker • Call/Put Walls • Taker-Flow Positioning Toggle'
+            )}
+          {activeNav === 'MOD_LEAD_LAG' &&
+            renderDerivativesPanel(
+              'LEAD_LAG_HY',
+              'Cross-Exchange Hayashi-Yoshida Lead-Lag Matrix (-100ms to +100ms)',
+              'Full Grafana Panel • Asynchronous Tick Covariance Curves • 3×3 Antisymmetric Millisecond Lag Matrix across Binance Spot, Futures & Deribit'
+            )}
+
+          {/* 5. NOTIFICATIONS (Gmail + Whale Radar Console) */}
           {activeNav === 'NOTIFICATIONS' && (
             <div className="ed-feature-grid">
               <div className="ed-card" style={{ padding: 18 }}>
@@ -1411,7 +2187,7 @@ export const EigenDeskWebApp: React.FC = () => {
                     Trigger Whale Alert
                   </button>
                 </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 300, overflowY: 'auto' }}>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 320, overflowY: 'auto' }}>
                   {whaleHistory.length === 0 ? (
                     <div style={{ fontSize: 12.5, color: '#64748B' }}>
                       Monitoring for high-capital whale transactions above {formatUsdCompact(getWhaleAlertConfig().minNotionalUsd)}...
@@ -1446,399 +2222,6 @@ export const EigenDeskWebApp: React.FC = () => {
                   )}
                 </div>
               </div>
-            </div>
-          )}
-
-          {/* Default & Focused Analytical Bento Workspace (Frames 00:03-00:09) */}
-          {activeNav !== 'SURFACE_3D' && activeNav !== 'NOTIFICATIONS' && (
-            <div className="ed-bento">
-              {/* COLUMN 1: Arbitrage & Cross-Exchange Spreads (Frames 00:01 & 00:05) */}
-              {activeChips.includes('Arbitrage Spreads') && (
-                <div className="ed-card" style={{ padding: 14 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>Arbitrage &amp; eSSVI Spreads</span>
-                    <span className="mono" style={{ fontSize: 10.5, color: '#64748B' }}>USD / VOL PTS</span>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 12 }}>
-                    {venueFilters.map((vf) => (
-                      <span
-                        key={vf}
-                        className="ed-chip"
-                        style={{ fontSize: 10.5, padding: '2px 7px' }}
-                        onClick={() =>
-                          setVenueFilters((prev) => (prev.length > 1 ? prev.filter((x) => x !== vf) : prev))
-                        }
-                      >
-                        {vf} ×
-                      </span>
-                    ))}
-                  </div>
-
-                  {/* Section 1: eSSVI Strike Arbitrage & Durrleman g(k) */}
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#0F172A', marginBottom: 6 }}>
-                    eSSVI 30D SMILE &amp; DURRLEMAN g(k)
-                  </div>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, marginBottom: 14 }} className="mono">
-                    <thead>
-                      <tr style={{ color: '#94A3B8', fontSize: 10, borderBottom: '1px solid #E5E7EB', textAlign: 'left' }}>
-                        <th style={{ padding: '4px 2px' }}>STRIKE</th>
-                        <th style={{ padding: '4px 2px' }}>IV %</th>
-                        <th style={{ padding: '4px 2px' }}>Δ eSSVI</th>
-                        <th style={{ padding: '4px 2px', textAlign: 'right' }}>g(k)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {arbitrageRows.map((r) => (
-                        <tr key={r.code} style={{ borderBottom: '1px solid #F1F5F9' }}>
-                          <td style={{ padding: '6px 2px', fontWeight: 700 }}>{r.code}</td>
-                          <td style={{ padding: '6px 2px' }}>{r.iv.toFixed(1)}%</td>
-                          <td style={{ padding: '6px 2px', color: r.diff >= 0 ? '#16A34A' : '#DC2626', fontWeight: 600 }}>
-                            {fmtSigned(r.diff, 2)}
-                          </td>
-                          <td
-                            style={{
-                              padding: '6px 2px',
-                              textAlign: 'right',
-                              color: r.violated ? '#DC2626' : '#15803D',
-                              fontWeight: 700,
-                            }}
-                          >
-                            {r.gVal.toFixed(3)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-
-                  {/* Section 2: Cross-Exchange Lead-Lag & Basis */}
-                  <div style={{ fontSize: 11, fontWeight: 700, color: '#0F172A', marginBottom: 6 }}>
-                    CROSS-VENUE LEAD-LAG (HAYASHI-YOSHIDA)
-                  </div>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }} className="mono">
-                    <thead>
-                      <tr style={{ color: '#94A3B8', fontSize: 10, borderBottom: '1px solid #E5E7EB', textAlign: 'left' }}>
-                        <th style={{ padding: '4px 2px' }}>PAIR</th>
-                        <th style={{ padding: '4px 2px' }}>LEADER</th>
-                        <th style={{ padding: '4px 2px' }}>LAG</th>
-                        <th style={{ padding: '4px 2px', textAlign: 'right' }}>CORR</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {state.derivatives.leadLag.pairs.map((p) => {
-                        const leader = p.lagMs >= 0 ? p.a : p.b;
-                        return (
-                          <tr key={`${p.a}-${p.b}`} style={{ borderBottom: '1px solid #F1F5F9' }}>
-                            <td style={{ padding: '6px 2px', fontWeight: 600 }}>
-                              {p.a.replace('BINANCE_', '').slice(0, 4)}/{p.b.replace('BINANCE_', '').slice(0, 4)}
-                            </td>
-                            <td style={{ padding: '6px 2px', color: '#15803D', fontWeight: 700 }}>
-                              {leader.replace('BINANCE_', '')}
-                            </td>
-                            <td style={{ padding: '6px 2px' }}>{p.lagMs >= 0 ? `+${p.lagMs.toFixed(0)}` : p.lagMs.toFixed(0)}ms</td>
-                            <td style={{ padding: '6px 2px', textAlign: 'right', color: '#16A34A', fontWeight: 700 }}>
-                              {(p.peakCorrelation * 100).toFixed(0)}%
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              {/* COLUMN 2: Pricing Window + Live Price/Dupire Curve + Dark 3D/Topology Map (Frames 00:05-00:09) */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                {activeChips.includes('Pricing Window') && (
-                  <div className="ed-card" style={{ padding: 14 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>Pricing Window</span>
-                      <div style={{ display: 'flex', gap: 4 }}>
-                        {(['BTCUSDT', 'ETHUSDT', 'SOLUSDT'] as const).map((s) => (
-                          <button
-                            key={s}
-                            type="button"
-                            onClick={() => setSymbol(s)}
-                            className="mono"
-                            style={{
-                              background: symbol === s ? '#0F172A' : '#F1F5F9',
-                              color: symbol === s ? '#FFFFFF' : '#475569',
-                              border: 'none',
-                              borderRadius: 5,
-                              padding: '3px 8px',
-                              fontSize: 10.5,
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                            }}
-                          >
-                            {s.replace('USDT', '')}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div style={{ overflowX: 'auto' }}>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }} className="mono">
-                        <thead>
-                          <tr style={{ color: '#94A3B8', fontSize: 10, borderBottom: '1px solid #E5E7EB', textAlign: 'left' }}>
-                            <th style={{ padding: '4px 4px' }}>TYPE</th>
-                            <th style={{ padding: '4px 4px' }}>VENUE</th>
-                            <th style={{ padding: '4px 4px' }}>PRICE</th>
-                            <th style={{ padding: '4px 4px' }}>SIZE</th>
-                            <th style={{ padding: '4px 4px', textAlign: 'right' }}>NOTIONAL</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {pricingRows.map((row) => (
-                            <tr key={row.id} style={{ borderBottom: '1px solid #F1F5F9' }}>
-                              <td style={{ padding: '5px 4px' }}>{renderBadge(row.type)}</td>
-                              <td style={{ padding: '5px 4px', color: '#475569' }}>{row.venue}</td>
-                              <td style={{ padding: '5px 4px', fontWeight: 700 }}>${row.price.toFixed(2)}</td>
-                              <td style={{ padding: '5px 4px' }}>{row.size.toFixed(3)}</td>
-                              <td style={{ padding: '5px 4px', textAlign: 'right', fontWeight: 600 }}>
-                                {formatUsdCompact(row.notional)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                {/* Middle Card: Smooth Area Line Chart (Spot / eSSVI vs Dupire / Hawkes) */}
-                <div className="ed-card" style={{ padding: 14 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 700 }}>Live Curves &amp; Volatility</span>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      {(
-                        [
-                          ['SPOT', 'Spot & Micro'],
-                          ['ESSVI_DUPIRE', 'eSSVI vs Dupire'],
-                          ['HAWKES', 'Monte Carlo'],
-                        ] as const
-                      ).map(([id, lbl]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => setCurveTab(id)}
-                          style={{
-                            background: curveTab === id ? '#0F172A' : '#F1F5F9',
-                            color: curveTab === id ? '#FFFFFF' : '#475569',
-                            border: 'none',
-                            borderRadius: 5,
-                            padding: '3px 8px',
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          {lbl}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  {curveTab === 'SPOT' && (
-                    <InteractiveAreaLineChart
-                      series={[
-                        { id: 'mid', label: `${symbol} Spot Mid`, color: '#16A34A', values: state.priceSeries, fillArea: true },
-                        { id: 'micro', label: 'Stoikov Micro-Price', color: '#0F172A', values: state.microSeries, dashed: true },
-                      ]}
-                      xLabels={state.timeLabels}
-                      decimals={1}
-                    />
-                  )}
-                  {curveTab === 'ESSVI_DUPIRE' && (
-                    <InteractiveAreaLineChart
-                      series={[
-                        {
-                          id: 'essvi',
-                          label: 'eSSVI Implied Vol (%)',
-                          color: '#16A34A',
-                          values: (state.volSurface.essvi?.essviIvMatrix[1] ?? state.volSurface.sviIvMatrix[1] ?? []).map((v) => v * 100),
-                          fillArea: true,
-                        },
-                        {
-                          id: 'dupire',
-                          label: 'Dupire Local Vol σ_loc (%)',
-                          color: '#0F172A',
-                          values: (state.volSurface.dupireLocalVolMatrix?.[1] ?? []).map((v) => v * 100),
-                          dashed: true,
-                        },
-                      ]}
-                      xLabels={state.volSurface.moneynessGrid.map((m) => `${Math.round(m * 100)}%`)}
-                      unit="%"
-                      decimals={1}
-                    />
-                  )}
-                  {curveTab === 'HAWKES' && (
-                    <InteractiveAreaLineChart
-                      series={[
-                        {
-                          id: 'p50',
-                          label: 'Heston MC Median',
-                          color: '#16A34A',
-                          values: state.monteCarlo.fanCone.map((p) => p.p50),
-                          fillArea: true,
-                        },
-                        {
-                          id: 'p95',
-                          label: '95th Percentile',
-                          color: '#22C55E',
-                          values: state.monteCarlo.fanCone.map((p) => p.p95),
-                          dashed: true,
-                        },
-                        {
-                          id: 'p5',
-                          label: '5th Tail Risk',
-                          color: '#EF4444',
-                          values: state.monteCarlo.fanCone.map((p) => p.p5),
-                          dashed: true,
-                        },
-                      ]}
-                      xLabels={state.monteCarlo.fanCone.map((p) => `D${p.day}`)}
-                      decimals={0}
-                    />
-                  )}
-                </div>
-
-                {/* Bottom Card: Signature Dark Interactive 3D / Topology Map Card (Frame 00:09 "Energy Map") */}
-                {activeChips.includes('3D & Topology Map') && (
-                  <div className="ed-card" style={{ padding: 14 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
-                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>
-                        {darkMapTab === 'SURFACE_3D' ? '3D eSSVI / Dupire Manifold' : 'RMT Correlation Topology Map'}
-                      </span>
-                      <div style={{ display: 'flex', gap: 4 }}>
-                        <button
-                          type="button"
-                          onClick={() => setDarkMapTab('SURFACE_3D')}
-                          style={{
-                            background: darkMapTab === 'SURFACE_3D' ? '#0F172A' : '#F1F5F9',
-                            color: darkMapTab === 'SURFACE_3D' ? '#FFFFFF' : '#475569',
-                            border: 'none',
-                            borderRadius: 5,
-                            padding: '3px 8px',
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          3D Vol WebGL
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDarkMapTab('TOPOLOGY_MST')}
-                          style={{
-                            background: darkMapTab === 'TOPOLOGY_MST' ? '#0F172A' : '#F1F5F9',
-                            color: darkMapTab === 'TOPOLOGY_MST' ? '#FFFFFF' : '#475569',
-                            border: 'none',
-                            borderRadius: 5,
-                            padding: '3px 8px',
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          RMT MST Map
-                        </button>
-                      </div>
-                    </div>
-
-                    {darkMapTab === 'SURFACE_3D' ? (
-                      <div style={{ background: '#0B111E', borderRadius: 8, overflow: 'hidden' }}>
-                        <ThreeSurfaceViewport
-                          width={470}
-                          height={240}
-                          zMatrix={rawPctMatrix}
-                          overlayZMatrix={sviPctMatrix}
-                          xLabels={state.volSurface.moneynessGrid.map((m) => `${Math.round(m * 100)}%`)}
-                          yLabels={state.volSurface.maturityLabels}
-                          zUnit="%"
-                          palette="EIGEN_CYAN"
-                          showWireframe
-                          showOverlay
-                          autoRotate
-                          cameraPreset="ISO"
-                          paused={globalExecPaused}
-                          shaderMode={volShaderMode}
-                          onChangeShaderMode={setVolShaderMode}
-                          localVolZMatrix={state.volSurface.dupireLocalVolMatrix}
-                          durrlemanGMatrix={state.volSurface.durrlemanGMatrix}
-                          partialWTMatrix={state.volSurface.essvi?.marketArbitrageReport.partialWTMatrix}
-                          arbitrageHeatmapMatrix={state.volSurface.arbitrageHeatmapMatrix}
-                          zeroCopyViews={zeroCopyViews}
-                        />
-                      </div>
-                    ) : (
-                      <DarkRmtTopologyMap topology={state.topology} />
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* COLUMN 3: Term Structure + Grouped Horizontal Bars + Diverging Balances (Frames 00:03-00:09) */}
-              {activeChips.includes('Flow Balances') && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                  <div className="ed-card" style={{ padding: 14 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>Term IV &amp; Risk Metrics</span>
-                      <span className="mono" style={{ fontSize: 10, color: '#16A34A', fontWeight: 700 }}>
-                        VaR95 {state.monteCarlo.var95Pct.toFixed(1)}%
-                      </span>
-                    </div>
-                    <InteractiveAreaLineChart
-                      series={[
-                        {
-                          id: 'atm-iv',
-                          label: 'ATM Implied Vol (%)',
-                          color: '#16A34A',
-                          values: state.volSurface.rawIvMatrix.map((row) => (row[Math.floor(row.length / 2)] ?? 0.5) * 100),
-                          fillArea: true,
-                        },
-                        {
-                          id: 'atm-loc',
-                          label: 'ATM Dupire Local Vol (%)',
-                          color: '#14532D',
-                          values: (state.volSurface.dupireLocalVolMatrix ?? state.volSurface.rawIvMatrix).map(
-                            (row) => (row[Math.floor(row.length / 2)] ?? 0.5) * 100
-                          ),
-                          dashed: true,
-                        },
-                      ]}
-                      xLabels={state.volSurface.maturityLabels}
-                      unit="%"
-                      height={148}
-                      decimals={1}
-                    />
-                  </div>
-
-                  <div className="ed-card" style={{ padding: 14 }}>
-                    <div style={{ fontSize: 13.5, fontWeight: 700, marginBottom: 10 }}>
-                      Average HRP Position &amp; Volatility (%)
-                    </div>
-                    <GroupedHorizontalPositionBars groups={hrpGroups} unit="%" />
-                  </div>
-
-                  <div className="ed-card" style={{ padding: 14 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-                      <span style={{ fontSize: 13.5, fontWeight: 700 }}>Order Flow &amp; GEX Balances</span>
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: 10,
-                          fontWeight: 700,
-                          color: state.ai.anomalyType === 'NORMAL' ? '#15803D' : '#DC2626',
-                        }}
-                      >
-                        {state.ai.anomalyType.replace(/_/g, ' ')}
-                      </span>
-                    </div>
-                    <DivergingBalanceBars items={balanceItems} />
-                  </div>
-                </div>
-              )}
             </div>
           )}
         </div>
