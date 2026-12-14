@@ -11,6 +11,8 @@
   ],
   "scripts": {
     "build": "node scripts/build-all.mjs",
+    "build:web": "webpack --config scripts/webpack.web.cjs",
+    "start": "node web/server.mjs",
     "typecheck": "node scripts/typecheck-all.mjs",
     "test": "jest --runInBand",
     "package:moodle": "node scripts/package-submission.mjs",

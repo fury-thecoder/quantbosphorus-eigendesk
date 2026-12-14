@@ -3,7 +3,7 @@ const path = require('path');
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'jsdom',
-  roots: ['<rootDir>/packages', '<rootDir>/plugins'],
+  roots: ['<rootDir>/packages', '<rootDir>/plugins', '<rootDir>/web'],
   testMatch: ['**/__tests__/**/*.test.ts?(x)'],
   moduleNameMapper: {
     '^@quantbosphorus/quant-core$': path.resolve(__dirname, 'packages/quant-core/src/index.ts'),

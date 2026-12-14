@@ -1,0 +1,17 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "baseUrl": "..",
+    "noEmit": true,
+    "paths": {
+      "@quantbosphorus/quant-core": ["packages/quant-core/src/index.ts"],
+      "@grafana/data": ["web/src/grafanaDataBrowserShim.ts"]
+    }
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    "../plugins/utkansalkim-eigendesk3d-panel/src/components/ThreeSurfaceViewport.tsx",
+    "../plugins/utkansalkim-eigendesk3d-panel/src/types.ts"
+  ]
+}
