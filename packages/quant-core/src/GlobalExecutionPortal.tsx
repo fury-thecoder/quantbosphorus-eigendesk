@@ -13,6 +13,7 @@ import {
   toggleGlobalExecution,
 } from './globalExecutionEngine';
 import { STUDENT_ATTRIBUTION } from './types';
+import { WhaleAndMailAlertOverlay } from './WhaleAndMailAlertPortal';
 
 // ============================================================================
 // Singleton Portal Lease — ensures strictly ONE Global Switch & Overlay across
@@ -463,6 +464,9 @@ export const GlobalExecutionPortalHost: React.FC = () => {
 
   const content = (
     <>
+      {/* 0. Project-Wide Little Whale Alerts (with Whale Icon) & Registered Gmail Action Notifier */}
+      <WhaleAndMailAlertOverlay executionModeActive={switchState.active} />
+
       {/* 1. Single Project-Wide Global Execution Switch (always accessible when OFF) */}
       {!switchState.active && (
         <button

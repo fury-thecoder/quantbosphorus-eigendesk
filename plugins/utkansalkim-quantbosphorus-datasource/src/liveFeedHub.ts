@@ -11,6 +11,8 @@ import {
   ExchangeSyncSnapshot,
   FeedConnectionStatus,
   FuturesMarketState,
+  getWhaleAlertConfig,
+  ingestCandidateWhaleTrade,
   isBinanceSbeBuffer,
   LiquidationEvent,
   LockFreeTelemetrySnapshot,
@@ -106,16 +108,47 @@ export class LivePublicFeedHub {
     liquidationEvents: [],
   };
 
+  private estimateBookSideDepthUsd(side: 'BUY' | 'SELL'): number | undefined {
+    const ob = this.state.orderBook;
+    if (!ob) return undefined;
+    const levels = side === 'BUY' ? ob.asks : ob.bids;
+    let total = 0;
+    for (const lv of levels) total += lv.price * lv.size;
+    return total > 0 ? total : undefined;
+  }
+
   private pushSpotTradeEvent(E: number, price: number, size: number, side: 'BUY' | 'SELL'): void {
     this.state.eventSeq++;
     this.state.spotTradeEvents.push({ seq: this.state.eventSeq, E, price, size, side });
     if (this.state.spotTradeEvents.length > 256) this.state.spotTradeEvents.shift();
+    if (price * size >= getWhaleAlertConfig().minNotionalUsd) {
+      ingestCandidateWhaleTrade({
+        symbol: this.activeSymbol.toUpperCase(),
+        side,
+        price,
+        size,
+        timestamp: E,
+        venue: 'Binance Spot',
+        bookSideDepthUsd: this.estimateBookSideDepthUsd(side),
+      });
+    }
   }
 
   private pushFuturesTradeEvent(E: number, price: number, size: number, side: 'BUY' | 'SELL'): void {
     this.state.eventSeq++;
     this.state.futuresTradeEvents.push({ seq: this.state.eventSeq, E, price, size, side });
     if (this.state.futuresTradeEvents.length > 256) this.state.futuresTradeEvents.shift();
+    if (price * size >= getWhaleAlertConfig().minNotionalUsd) {
+      ingestCandidateWhaleTrade({
+        symbol: this.activeSymbol.toUpperCase(),
+        side,
+        price,
+        size,
+        timestamp: E,
+        venue: 'Binance Futures',
+        bookSideDepthUsd: this.estimateBookSideDepthUsd(side),
+      });
+    }
   }
 
   private pushDeribitTickEvent(E: number, price: number, size = 1): void {
@@ -128,6 +161,18 @@ export class LivePublicFeedHub {
     this.state.eventSeq++;
     this.state.liquidationEvents.push({ seq: this.state.eventSeq, event });
     if (this.state.liquidationEvents.length > 256) this.state.liquidationEvents.shift();
+    if (event.notionalUsd >= getWhaleAlertConfig().minNotionalUsd) {
+      const side: 'BUY' | 'SELL' = event.side === 'SHORT_LIQ' ? 'BUY' : 'SELL';
+      ingestCandidateWhaleTrade({
+        symbol: event.symbol,
+        side,
+        price: event.price,
+        size: event.quantity,
+        timestamp: event.exchangeTimestampE,
+        venue: `Binance Futures ${event.side === 'SHORT_LIQ' ? 'Short Liq' : 'Long Liq'}`,
+        bookSideDepthUsd: this.estimateBookSideDepthUsd(side),
+      });
+    }
   }
 
   acquire(symbol: string, binanceBaseUrl?: string, deribitUrl?: string): () => void {

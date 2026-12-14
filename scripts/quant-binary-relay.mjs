@@ -1,4 +1,5 @@
 import http from 'node:http';
+import tls from 'node:tls';
 import { WebSocketServer, WebSocket } from 'ws';
 import { encode as msgpackEncode } from '@msgpack/msgpack';
 import { Worker } from 'node:worker_threads';
@@ -15,6 +16,154 @@ import { Worker } from 'node:worker_threads';
 const PORT = Number(process.env.QUANT_RELAY_PORT || 3099);
 const PAIR = (process.env.QUANT_SYMBOL || 'btcusdt').toLowerCase();
 const BINANCE_API_KEY = process.env.BINANCE_API_KEY || '';
+
+// In-memory Gmail alert relay configuration & outbox (App Password is NEVER written to disk)
+const mailRelayConfig = {
+  enabled: true,
+  recipientEmail: (process.env.GMAIL_RECIPIENT_EMAIL || '').trim(),
+  senderEmail: (process.env.GMAIL_SENDER_EMAIL || process.env.GMAIL_RECIPIENT_EMAIL || '').trim(),
+  appPassword: (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, ''),
+};
+const emailOutbox = [];
+
+function readJsonBody(req, maxBytes = 131072) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8').trim();
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function encodeMimeHeaderUtf8(str) {
+  const clean = String(str || '').replace(/[\r\n]+/g, ' ').trim();
+  return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
+}
+
+function sanitizeEmailAddress(addr) {
+  return String(addr || '').replace(/[\r\n<>]/g, '').trim();
+}
+
+/**
+ * Zero-dependency RFC-5321 implicit-TLS SMTP client targeting smtp.gmail.com:465.
+ * Uses AUTH LOGIN with a Gmail address + 16-character Google App Password.
+ */
+function sendGmailViaTlsSmtp({ senderEmail, appPassword, recipientEmail, subject, htmlBody }) {
+  return new Promise((resolve, reject) => {
+    const sender = sanitizeEmailAddress(senderEmail);
+    const recipient = sanitizeEmailAddress(recipientEmail);
+    const cleanPass = String(appPassword || '').replace(/\s+/g, '');
+    if (!sender || !recipient || !cleanPass) {
+      reject(new Error('Missing senderEmail, recipientEmail, or Gmail App Password'));
+      return;
+    }
+
+    const messageId = `<qb-${Date.now()}-${Math.floor(Math.random() * 1e6)}@quantbosphorus.local>`;
+    const base64Body = Buffer.from(String(htmlBody || ''), 'utf8')
+      .toString('base64')
+      .replace(/.{1,76}/g, '$&\r\n');
+
+    const mimeMessage = [
+      `From: QuantBosphorus Alerts <${sender}>`,
+      `To: <${recipient}>`,
+      `Subject: ${encodeMimeHeaderUtf8(subject)}`,
+      `Date: ${new Date().toUTCString()}`,
+      `Message-ID: ${messageId}`,
+      `MIME-Version: 1.0`,
+      `Content-Type: text/html; charset=UTF-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      base64Body,
+      `.`,
+    ].join('\r\n');
+
+    const steps = [
+      { expect: 220, send: `EHLO quantbosphorus.local` },
+      { expect: 250, send: `AUTH LOGIN` },
+      { expect: 334, send: Buffer.from(sender, 'utf8').toString('base64') },
+      { expect: 334, send: Buffer.from(cleanPass, 'utf8').toString('base64') },
+      { expect: 235, send: `MAIL FROM:<${sender}>` },
+      { expect: 250, send: `RCPT TO:<${recipient}>` },
+      { expect: 250, send: `DATA` },
+      { expect: 354, send: mimeMessage },
+      { expect: 250, send: `QUIT`, done: true },
+    ];
+
+    let stepIdx = 0;
+    let lineBuf = '';
+    let settled = false;
+
+    const finishOk = (smtpLine) => {
+      if (settled) return;
+      settled = true;
+      socket.end();
+      resolve({ messageId, smtpResponse: smtpLine });
+    };
+
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      reject(err);
+    };
+
+    const socket = tls.connect(
+      { host: 'smtp.gmail.com', port: 465, servername: 'smtp.gmail.com', rejectUnauthorized: true },
+      () => {}
+    );
+    socket.setEncoding('utf8');
+    socket.setTimeout(8500, () => finishErr(new Error('Gmail SMTP TLS timeout (8.5s)')));
+    socket.on('error', (err) => finishErr(err));
+
+    socket.on('data', (chunk) => {
+      lineBuf += chunk;
+      let nl = lineBuf.indexOf('\n');
+      while (nl !== -1) {
+        const line = lineBuf.slice(0, nl).replace(/\r$/, '');
+        lineBuf = lineBuf.slice(nl + 1);
+        nl = lineBuf.indexOf('\n');
+
+        // Wait for final line of multi-line SMTP responses (space at index 3, e.g. "250 OK")
+        if (!/^\d{3} /.test(line)) {
+          continue;
+        }
+        const code = Number(line.slice(0, 3));
+        const current = steps[stepIdx];
+        if (!current) {
+          finishOk(line);
+          return;
+        }
+        if (code !== current.expect) {
+          finishErr(new Error(`SMTP rejected step ${stepIdx + 1} (expected ${current.expect}, got ${line})`));
+          return;
+        }
+        stepIdx++;
+        if (current.done) {
+          socket.write(`${current.send}\r\n`);
+          finishOk(line);
+          return;
+        }
+        socket.write(`${current.send}\r\n`);
+      }
+    });
+  });
+}
 
 // SharedArrayBuffer + Atomics worker_thread for zero-jank SBE binary encoding on backend
 const SAB_SIZE = 4096;
@@ -137,7 +286,7 @@ async function fetchWebNewsHeadlines(symbol) {
 
 const httpServer = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   if (req.method === 'OPTIONS') {
     res.writeHead(204);
@@ -146,6 +295,146 @@ const httpServer = http.createServer(async (req, res) => {
   }
 
   const parsedUrl = new URL(req.url || '/', `http://127.0.0.1:${PORT}`);
+  if (parsedUrl.pathname === '/api/alerts/config' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      if (typeof body.recipientEmail === 'string') mailRelayConfig.recipientEmail = body.recipientEmail.trim();
+      if (typeof body.senderEmail === 'string') mailRelayConfig.senderEmail = body.senderEmail.trim();
+      if (typeof body.appPassword === 'string' && body.appPassword.trim()) {
+        mailRelayConfig.appPassword = body.appPassword.replace(/\s+/g, '');
+      }
+      if (typeof body.enabled === 'boolean') mailRelayConfig.enabled = body.enabled;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          recipientEmail: mailRelayConfig.recipientEmail,
+          senderEmail: mailRelayConfig.senderEmail,
+          hasSmtpCredentials: Boolean(mailRelayConfig.senderEmail && mailRelayConfig.appPassword),
+        })
+      );
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Bad request' }));
+    }
+    return;
+  }
+
+  if (parsedUrl.pathname === '/api/alerts/outbox' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        recipientEmail: mailRelayConfig.recipientEmail,
+        senderEmail: mailRelayConfig.senderEmail,
+        hasSmtpCredentials: Boolean(mailRelayConfig.senderEmail && mailRelayConfig.appPassword),
+        outbox: emailOutbox,
+      })
+    );
+    return;
+  }
+
+  if (parsedUrl.pathname === '/api/alerts/send-email' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req);
+      const recipientEmail = sanitizeEmailAddress(body.recipientEmail || mailRelayConfig.recipientEmail);
+      const senderEmail = sanitizeEmailAddress(body.senderEmail || mailRelayConfig.senderEmail || recipientEmail);
+      const appPassword = String(body.appPassword || mailRelayConfig.appPassword || '').replace(/\s+/g, '');
+      const subject = String(body.subject || '[QuantBosphorus] Market Action Notification');
+      const htmlBody = String(body.htmlBody || body.textBody || '');
+      const category = String(body.category || 'MARKET_ACTION');
+      const symbol = String(body.symbol || PAIR.toUpperCase());
+
+      if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(recipientEmail)) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'Valid recipientEmail is required.' }));
+        return;
+      }
+
+      if (senderEmail && appPassword) {
+        try {
+          const smtp = await sendGmailViaTlsSmtp({
+            senderEmail,
+            appPassword,
+            recipientEmail,
+            subject,
+            htmlBody,
+          });
+          emailOutbox.unshift({
+            timestamp: Date.now(),
+            recipientEmail,
+            category,
+            symbol,
+            subject,
+            deliveryMode: 'GMAIL_SMTP_TLS',
+            messageId: smtp.messageId,
+          });
+          if (emailOutbox.length > 50) emailOutbox.pop();
+          console.log(`[QuantRelay][Gmail SMTP] Sent "${subject}" -> ${recipientEmail}`);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: true,
+              deliveryMode: 'GMAIL_SMTP_TLS',
+              messageId: smtp.messageId,
+              detail: `Delivered live via smtp.gmail.com:465 to ${recipientEmail}`,
+            })
+          );
+          return;
+        } catch (smtpErr) {
+          const errMsg = smtpErr instanceof Error ? smtpErr.message : String(smtpErr);
+          console.warn(`[QuantRelay][Gmail SMTP] Failed (${errMsg}); queuing in local outbox.`);
+          emailOutbox.unshift({
+            timestamp: Date.now(),
+            recipientEmail,
+            category,
+            symbol,
+            subject,
+            deliveryMode: 'OUTBOX_SMTP_FALLBACK',
+            error: errMsg,
+          });
+          if (emailOutbox.length > 50) emailOutbox.pop();
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              ok: false,
+              deliveryMode: 'SMTP_ERROR',
+              error: `Gmail SMTP error: ${errMsg}`,
+            })
+          );
+          return;
+        }
+      }
+
+      // No App Password provided yet -> queue cleanly in local outbox
+      const queuedId = `outbox-${Date.now()}`;
+      emailOutbox.unshift({
+        timestamp: Date.now(),
+        recipientEmail,
+        category,
+        symbol,
+        subject,
+        deliveryMode: 'OUTBOX_QUEUED_NO_APP_PASSWORD',
+        messageId: queuedId,
+      });
+      if (emailOutbox.length > 50) emailOutbox.pop();
+      console.log(`[QuantRelay][Mail Outbox] Queued "${subject}" for ${recipientEmail} (set GMAIL_APP_PASSWORD for live SMTP)`);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          deliveryMode: 'OUTBOX_QUEUED_NO_APP_PASSWORD',
+          messageId: queuedId,
+          detail: `Queued for ${recipientEmail}. Enter a 16-char Google App Password (or set GMAIL_APP_PASSWORD) for direct Gmail inbox SMTP delivery.`,
+        })
+      );
+    } catch (err) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Bad request' }));
+    }
+    return;
+  }
+
   if (parsedUrl.pathname === '/api/market-intel') {
     const t0 = performance.now();
     const rawSym = (parsedUrl.searchParams.get('symbol') || PAIR).toUpperCase().replace(/[^A-Z0-9]/g, '');

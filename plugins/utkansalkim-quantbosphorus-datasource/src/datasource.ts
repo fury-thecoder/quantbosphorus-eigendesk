@@ -16,8 +16,11 @@ import {
   computeHRPWeights,
   DerivativesFlowSuite,
   encodeBinanceSbeDepthFrame,
+  evaluateMarketStateForEmailAction,
   FeedConnectionStatus,
   getCurrentShockState,
+  getWhaleAlertConfig,
+  ingestCandidateWhaleTrade,
   isGlobalExecutionActive,
   MicrostructureAiResult,
   OnlineIsolationForest,
@@ -45,6 +48,7 @@ export class QuantBosphorusDataSource extends DataSourceApi<QuantQuery, QuantDat
   private prevOrderBook: OrderBookSnapshot | null = null;
   private dsOptions: QuantDataSourceOptions;
   private derivativesSuites = new Map<string, { suite: DerivativesFlowSuite; lastSeq: number }>();
+  private simFrameCounter = 0;
 
   constructor(instanceSettings: DataSourceInstanceSettings<QuantDataSourceOptions>) {
     super(instanceSettings);
@@ -231,6 +235,38 @@ export class QuantBosphorusDataSource extends DataSourceApi<QuantQuery, QuantDat
         symbol,
         spotPrice: lob.midPrice,
         orderBook: lob,
+        microstructureAi: ai,
+      });
+
+      // Surface simulated whale block prints (rate-limited inside whale engine) & evaluate Gmail action alerts
+      this.simFrameCounter++;
+      if (feedStatus === 'DETERMINISTIC_QUANT_SIMULATOR' && lob.recentTrades.length > 0) {
+        const biggestWhale = lob.recentTrades
+          .filter((tr) => tr.isWhale)
+          .sort((a, b) => b.price * b.size - a.price * a.size)[0];
+        if (biggestWhale) {
+          const minUsd = getWhaleAlertConfig().minNotionalUsd;
+          const baseUsd = biggestWhale.price * biggestWhale.size;
+          const boostedSize =
+            baseUsd < minUsd && this.simFrameCounter % 4 === 0
+              ? (minUsd * (1.2 + (this.simFrameCounter % 5) * 0.35)) / Math.max(1e-6, biggestWhale.price)
+              : biggestWhale.size;
+          const sideDepthUsd = (biggestWhale.side === 'BUY' ? ai.askTotalDepth : ai.bidTotalDepth) * lob.midPrice;
+          ingestCandidateWhaleTrade({
+            symbol,
+            side: biggestWhale.side,
+            price: biggestWhale.price,
+            size: boostedSize,
+            timestamp: biggestWhale.timestamp,
+            venue: 'Quant Simulator (LOB Block)',
+            bookSideDepthUsd: sideDepthUsd,
+            isSimulated: true,
+          });
+        }
+      }
+      void evaluateMarketStateForEmailAction({
+        symbol,
+        spotPrice: lob.midPrice,
         microstructureAi: ai,
       });
 
@@ -545,6 +581,28 @@ export class QuantBosphorusDataSource extends DataSourceApi<QuantQuery, QuantDat
       spotPrice: volSurface.spotPrice,
       volSurface,
     });
+    void evaluateMarketStateForEmailAction({
+      symbol,
+      spotPrice: volSurface.spotPrice,
+      volSurface,
+    });
+    if (feedStatus === 'DETERMINISTIC_QUANT_SIMULATOR') {
+      this.simFrameCounter++;
+      if (this.simFrameCounter % 20 === 0) {
+        const simSide: 'BUY' | 'SELL' =
+          activeRegime === 'FLASH_CRASH' ? 'SELL' : activeRegime === 'GAMMA_SQUEEZE' ? 'BUY' : this.simFrameCounter % 40 === 0 ? 'BUY' : 'SELL';
+        const simNotional = getWhaleAlertConfig().minNotionalUsd * (1.35 + ((this.simFrameCounter / 20) % 3) * 0.6);
+        ingestCandidateWhaleTrade({
+          symbol,
+          side: simSide,
+          price: volSurface.spotPrice,
+          size: simNotional / Math.max(1e-6, volSurface.spotPrice),
+          timestamp: now,
+          venue: 'Quant Simulator (Block Tape)',
+          isSimulated: true,
+        });
+      }
+    }
     const greeksLandscape = computeGreeksRiskLandscape(volSurface.spotPrice, atmVol);
     const lobCanyon = this.simulator.generateLobCanyon();
 

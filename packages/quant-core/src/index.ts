@@ -3,6 +3,8 @@ export * from './prng';
 export * from './wasmMathKernel';
 export * from './sharedMemoryMap';
 export * from './globalExecutionEngine';
+export * from './marketAlertEngine';
+export * from './WhaleAndMailAlertPortal';
 export * from './GlobalExecutionPortal';
 export * from './sviWasmBridge';
 export * from './isolationForestWasmBridge';

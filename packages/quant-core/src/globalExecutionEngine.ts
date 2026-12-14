@@ -16,6 +16,7 @@
 
 import { BusEventWithPayload, EventBus } from '@grafana/data';
 import { WasmFlatIsolationForest } from './isolationForestWasmBridge';
+import { evaluateMarketStateForEmailAction } from './marketAlertEngine';
 import { setGlobalExecutionPausedBit, SharedMarketMemoryViews } from './sharedMemoryMap';
 import { QuantMarketSimulator } from './simulator';
 import {
@@ -866,7 +867,7 @@ export function analyzeRealtimeMarketActions(intel: MarketAndWebIntel): Realtime
     .map((b, i) => `Point ${i + 1}. ${b.replace(/[|]/g, ', ').replace(/±/g, 'plus or minus ')}`)
     .join(' ');
 
-  return {
+  const result: RealtimeExecutionMlAnalysis = {
     symbol: intel.symbol,
     timestamp: Date.now(),
     intel,
@@ -889,6 +890,23 @@ export function analyzeRealtimeMarketActions(intel: MarketAndWebIntel): Realtime
     bullets,
     plainSpeechText,
   };
+
+  void evaluateMarketStateForEmailAction({
+    symbol: result.symbol,
+    spotPrice: intel.spotPrice,
+    mlAnalysis: {
+      best15mAction: {
+        title: result.best15mAction.title,
+        min15BenefitPct: result.best15mAction.min15BenefitPct,
+        nowBenefitPct: result.best15mAction.nowBenefitPct,
+        confidencePct: result.best15mAction.confidencePct,
+        rationale: result.best15mAction.reason,
+      },
+      errorMargin15mPct: result.errorMargin15mPct,
+    },
+  });
+
+  return result;
 }
 
 /**
